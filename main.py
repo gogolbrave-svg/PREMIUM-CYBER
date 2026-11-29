@@ -2045,14 +2045,14 @@ def _parse_bill_input_text(raw_text: str) -> tuple[str, float] | None:
 def _build_catalog_keyboard() -> InlineKeyboardMarkup:
   return InlineKeyboardMarkup(
       inline_keyboard=[
-          [InlineKeyboardButton(text="🔍 Доксинг — 60$", callback_data="srv_Доксинг_60", style="primary")],
-          [InlineKeyboardButton(text="💣 Снос Telegram аккаунта — 90$", callback_data="srv_Снос_Telegram_аккаунта_90", style="danger")],
-          [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 120$", callback_data="srv_DDos-атака_сайта_120", style="danger")],
-          [InlineKeyboardButton(text="📸 Взлом Instagram — 160$", callback_data="srv_Взлом_Instagram_160", style="primary")],
-          [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 190$", callback_data="srv_Взлом_Telegram_аккаунта_190", style="danger")],
-          [InlineKeyboardButton(text="🪪 Слив базы сайта — 260$", callback_data="srv_Слив_базы_сайта_260", style="danger")],
-          [InlineKeyboardButton(text="💣 Снос TG канала или бота — 320$", callback_data="srv_Снос_TG_канала_или_бота_320", style="primary")],
-          [InlineKeyboardButton(text="🌐 Снос сайта — 460$", callback_data="srv_Снос_сайта_460", style="danger")],
+          [InlineKeyboardButton(text="🔍 Доксинг — 10$", callback_data="srv_Доксинг_10", style="primary")],
+          [InlineKeyboardButton(text="💣 Снос Telegram аккаунта — 30$", callback_data="srv_Снос_Telegram_аккаунта_30", style="danger")],
+          [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 60$", callback_data="srv_DDos-атака_сайта_60", style="danger")],
+          [InlineKeyboardButton(text="📸 Взлом Instagram — 80$", callback_data="srv_Взлом_Instagram_80", style="primary")],
+          [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 100$", callback_data="srv_Взлом_Telegram_аккаунта_100", style="danger")],
+          [InlineKeyboardButton(text="🪪 Слив базы сайта — 150$", callback_data="srv_Слив_базы_сайта_150", style="danger")],
+          [InlineKeyboardButton(text="💣 Снос TG канала или бота — 200$", callback_data="srv_Снос_TG_канала_или_бота_200", style="primary")],
+          [InlineKeyboardButton(text="🌐 Снос сайта — 300$", callback_data="srv_Снос_сайта_300", style="danger")],
           [InlineKeyboardButton(text="🛠 Особый заказ — Рассчитать стоимость", callback_data="srv_special_order", style="primary")],
           [InlineKeyboardButton(text="📖 О услугах", url="https://telegra.ph/Podrobnyj-gajd-po-uslugam-i-oformleniyu-zakaza-11-20-2")],
           [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_home", style="danger")],
