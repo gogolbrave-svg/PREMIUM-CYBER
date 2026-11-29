@@ -73,6 +73,7 @@ PROMO_CODES: dict[str, int] = {
     "FIRST25": 25,
     "FIRST30": 30,
     "FIRST50": 50,
+    "START": 20,
 }
 
 PENDING_PROMO_REQUESTS: dict[str, dict] = {}
@@ -4119,7 +4120,8 @@ async def scheduled_broadcast(bot: Bot):
           ]
           text = (
               "✨ <b>Специальное предложение</b>\n\n"
-              f"Действует персональная скидка <b>20%</b> до <b>{target_date.day} {months_ru[target_date.month]}</b>.\n\n"
+              f"Твой персональный промокод <b>START</b> на скидку <b>-20%</b> — действует до <b>{target_date.day} {months_ru[target_date.month]}</b>.\n"
+              "Используй промокод <code>START</code> на этапе оплаты — укажи его в разделе промокода при оформлении заказа.\n\n"
               "Ждем вас в боте 👇"
           )
           keyboard = InlineKeyboardMarkup(
