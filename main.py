@@ -2149,7 +2149,7 @@ def _build_payment_keyboard() -> InlineKeyboardMarkup:
           [
               InlineKeyboardButton(text="💳 Тенге (KZT)", callback_data="pay_currency_KZT", style="primary"),
           ],
-          [InlineKeyboardButton(text="⭐️ Оплата звёздами (XTR)", callback_data="pay_stars", style="primary")],
+          [InlineKeyboardButton(text="⭐️ Оплата звёздами", callback_data="pay_stars", style="primary")],
           [InlineKeyboardButton(text="🤖 Оплата через CryptoBot", callback_data="pay_cryptobot", style="primary")],
           [InlineKeyboardButton(text="🪙 Реквизиты (Крипта)", callback_data="crypto_expert", style="danger")],
           [InlineKeyboardButton(text="🎟 Промокод", callback_data="enter_promocode", style="primary")],
