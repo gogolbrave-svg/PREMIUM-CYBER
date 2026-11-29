@@ -2077,7 +2077,6 @@ def _build_catalog_keyboard() -> InlineKeyboardMarkup:
           [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 60$", callback_data="srv_DDos-атака_сайта_60", style="danger")],
           [InlineKeyboardButton(text="📸 Взлом Instagram — 80$", callback_data="srv_Взлом_Instagram_80", style="primary")],
           [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 100$", callback_data="srv_Взлом_Telegram_аккаунта_100", style="danger")],
-          [InlineKeyboardButton(text="🪪 Слив базы сайта — 150$", callback_data="srv_Слив_базы_сайта_150", style="danger")],
           [InlineKeyboardButton(text="💣 Снос TG канала или бота — 200$", callback_data="srv_Снос_TG_канала_или_бота_200", style="primary")],
           [InlineKeyboardButton(text="🌐 Снос сайта — 300$", callback_data="srv_Снос_сайта_300", style="danger")],
           [InlineKeyboardButton(text="🛠 Особый заказ — Рассчитать стоимость", callback_data="srv_special_order", style="primary")],
@@ -2502,7 +2501,7 @@ async def _render_target_step(event: Message | CallbackQuery, state: FSMContext)
     return
 
   await state.set_state(OrderForm.target_username)
-  link_services = ["снос сайта", "снос tg канала или бота", "ddos-атака сайта", "слив базы сайта"]
+  link_services = ["снос сайта", "снос tg канала или бота", "ddos-атака сайта"]
   if service_name.lower() in link_services:
     target_prompt = "Введите ссылку на ресурс цели следующим сообщением:"
   else:
