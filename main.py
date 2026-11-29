@@ -4848,10 +4848,11 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
     text = (
         f"❌ <b>Реквизиты временно недоступны</b>\n\n"
         f"Сейчас реквизиты для оплаты в <b>{config['name']}</b> временно недоступны, мы решаем эту проблему. "
-        f"Оплатите другим способом (CryptoBot или криптовалюта) 👇"
+        f"Оплатите другим способом (звёзды, CryptoBot или криптовалюта) 👇"
     )
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text="⭐️ Оплата звёздами", callback_data="pay_stars", style="primary")],
             [InlineKeyboardButton(text="🤖 Оплата через CryptoBot", callback_data="pay_cryptobot", style="primary")],
             [InlineKeyboardButton(text="🪙 Реквизиты (Крипта)", callback_data="crypto_expert", style="danger")],
             [InlineKeyboardButton(text="⬅️ Назад", callback_data="go_to_payment", style="danger")],
