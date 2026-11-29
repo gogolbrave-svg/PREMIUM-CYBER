@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import logging
+import math
 import os
 import random
 import re
@@ -18,7 +19,9 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    LabeledPrice,
     Message,
+    PreCheckoutQuery,
 )
 from aiohttp import ClientSession, web
 from dotenv import load_dotenv
@@ -36,6 +39,15 @@ ADMIN_ID_env = os.getenv("ADMIN_ID")
 ADMIN_ID = int(ADMIN_ID_env) if ADMIN_ID_env and ADMIN_ID_env.isdigit() else 0
 MANAGER_ID_env = os.getenv("MANAGER_ID")
 MANAGER_ID = int(MANAGER_ID_env) if MANAGER_ID_env and MANAGER_ID_env.isdigit() else 0
+
+# Стоимость 1 звезды при выводе с баланса бота в USD (по умолчанию $0.013 за 1 Star)
+STARS_WITHDRAW_RATE_env = os.getenv("STARS_WITHDRAW_USD_PER_STAR", "0.013")
+try:
+  STARS_WITHDRAW_USD_PER_STAR = float(STARS_WITHDRAW_RATE_env.replace(",", "."))
+  if STARS_WITHDRAW_USD_PER_STAR <= 0:
+    STARS_WITHDRAW_USD_PER_STAR = 0.013
+except ValueError:
+  STARS_WITHDRAW_USD_PER_STAR = 0.013
 
 if not BOT_TOKEN:
   raise ValueError("❌ BOT_TOKEN не найден!")
@@ -65,6 +77,14 @@ PROMO_CODES: dict[str, int] = {
 
 PENDING_PROMO_REQUESTS: dict[str, dict] = {}
 GRANTED_PROMO_DISCOUNTS: dict[int, dict] = {}
+
+
+def usd_to_stars_for_withdrawal(amount_usd: float | int) -> int:
+  """Переводит сумму заказа в USD в количество звёзд с учётом стоимости вывода."""
+  amt = float(amount_usd)
+  if amt <= 0:
+    return 1
+  return max(1, math.ceil(amt / STARS_WITHDRAW_USD_PER_STAR))
 
 
 class OrderForm(StatesGroup):
@@ -1621,7 +1641,13 @@ async def _handle_payment_method_back_unpaid_alert(bot: Bot, user):
     return
   if not (j.get("service_selected") or j.get("has_unpaid_active") or uid in PENDING_BILLS):
     return
-  if j.get("order_status") in {"✅ Оплачено через CryptoBot", "⏳ Ожидает проверки чека", "⚙️ В работе", "✅ Выполнен"}:
+  if j.get("order_status") in {
+      "✅ Оплачено через CryptoBot",
+      "✅ Оплачено звёздами (XTR)",
+      "⏳ Ожидает проверки чека",
+      "⚙️ В работе",
+      "✅ Выполнен",
+  }:
     return
   _cancel_unpaid_followup(uid)
   j["has_unpaid_active"] = True
@@ -2123,6 +2149,7 @@ def _build_payment_keyboard() -> InlineKeyboardMarkup:
           [
               InlineKeyboardButton(text="💳 Тенге (KZT)", callback_data="pay_currency_KZT", style="primary"),
           ],
+          [InlineKeyboardButton(text="⭐️ Оплата звёздами (XTR)", callback_data="pay_stars", style="primary")],
           [InlineKeyboardButton(text="🤖 Оплата через CryptoBot", callback_data="pay_cryptobot", style="primary")],
           [InlineKeyboardButton(text="🪙 Реквизиты (Крипта)", callback_data="crypto_expert", style="danger")],
           [InlineKeyboardButton(text="🎟 Промокод", callback_data="enter_promocode", style="primary")],
@@ -4673,6 +4700,123 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
       f"💳 <b>Выберите способ оплаты</b>{promo_line}"
   )
   await render_step(callback, state, "payment.jpg", payment_text, _build_payment_keyboard())
+
+
+@router.callback_query(F.data == "pay_stars")
+async def process_pay_stars(callback: CallbackQuery, state: FSMContext):
+  """Оплата любого заказа или счёта звёздами Telegram (XTR) без ограничений по сумме."""
+  user = callback.from_user
+  ctx = await _get_payment_context(user.id, state)
+  total_price = float(ctx["total_price"])
+  if total_price <= 0:
+    await callback.answer("❌ Сумма заказа не определена.", show_alert=True)
+    return
+
+  stars_amount = usd_to_stars_for_withdrawal(total_price)
+  await state.update_data(payment_method="stars")
+  await track_client_step(
+      callback.bot,
+      user,
+      "payment_method_selected",
+      service_name=ctx["service_name"],
+      price=total_price,
+      target=ctx["target_username"],
+      has_unpaid_active=True,
+  )
+
+  try:
+    await callback.answer()
+  except Exception:
+    pass
+
+  title = str(ctx["service_name"])[:32]
+  description = (
+      f"Оплата заказа: {ctx['service_name']} ({_format_price(total_price)}$)"
+  )[:255]
+  invoice_payload = f"stars_order:{user.id}:{uuid.uuid4().hex[:10]}"
+
+  try:
+    await callback.bot.send_invoice(
+        chat_id=user.id,
+        title=title,
+        description=description,
+        payload=invoice_payload,
+        currency="XTR",
+        prices=[LabeledPrice(label=f"{stars_amount} ⭐️", amount=stars_amount)],
+    )
+  except Exception as e:
+    logger.error(f"Ошибка выставления счёта в звёздах пользователю {user.id}: {e}")
+    await callback.bot.send_message(
+        chat_id=user.id,
+        text="❌ Не удалось сформировать счёт в звёздах. Попробуйте позже или выберите другой способ оплаты.",
+    )
+
+
+@router.pre_checkout_query()
+async def process_stars_pre_checkout(pre_checkout_query: PreCheckoutQuery):
+  if pre_checkout_query.invoice_payload.startswith("stars_order:"):
+    await pre_checkout_query.answer(ok=True)
+  else:
+    await pre_checkout_query.answer(ok=False, error_message="Некорректный платёж.")
+
+
+@router.message(F.successful_payment)
+async def process_stars_successful_payment(message: Message, state: FSMContext):
+  sp = message.successful_payment
+  if not sp or not sp.invoice_payload.startswith("stars_order:"):
+    return
+
+  user = message.from_user
+  await track_user(user)
+  _cancel_unpaid_followup(user.id)
+  task = ABANDONED_CHECKOUTS.pop(user.id, None)
+  if task:
+    task.cancel()
+  await delete_abandoned_reminder_db(user.id)
+
+  ctx = await _get_payment_context(user.id, state)
+  service_name = ctx["service_name"]
+  total_price = ctx["total_price"]
+  target_username = ctx["target_username"]
+  target_info = f"Цель: {target_username} | Звёзд: {sp.total_amount} ⭐️"
+  status_label = "✅ Оплачено звёздами (XTR)"
+
+  await add_order_to_db(user.id, service_name, total_price, status_label, target_info)
+  await _consume_promo_discount_after_payment(user.id)
+  PENDING_BILLS.pop(user.id, None)
+  await delete_pending_bill_db(user.id)
+  await _activate_send_thread(message.bot, user.id, kind="order")
+
+  journey = CLIENT_JOURNEY.get(user.id)
+  if journey is not None:
+    journey["has_unpaid_active"] = False
+    journey["order_status"] = status_label
+
+  notify_ids = {uid for uid in (ADMIN_ID, MANAGER_ID) if uid}
+  order_kb = _staff_paid_order_keyboard(user.id)
+  summary_card = _build_client_journey_summary(user.id, order_status_override=status_label)
+  for uid in notify_ids:
+    try:
+      await message.bot.send_message(
+          chat_id=uid,
+          text=(
+              f"⭐️ <b>Успешная оплата звёздами (XTR)</b>\n"
+              f"• Списано звёзд: <b>{sp.total_amount} ⭐️</b> (эквивалент вывода: <b>{_format_price(total_price)}$</b>)\n\n"
+              f"{summary_card}\n\n"
+              f"{_staff_commands_cheat_sheet()}"
+          ),
+          reply_markup=order_kb,
+          parse_mode="HTML",
+      )
+    except Exception:
+      pass
+
+  text = "✅ <b>Оплата звёздами подтверждена!</b>\n\nВаша заявка принята в работу."
+  keyboard = InlineKeyboardMarkup(
+      inline_keyboard=[[InlineKeyboardButton(text="🏠 На главную", callback_data="back_home", style="primary")]]
+  )
+  await render_step(message, state, "main.jpg", text, keyboard)
+  await state.clear()
 
 
 @router.callback_query(F.data.startswith("pay_currency_"))
