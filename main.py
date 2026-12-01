@@ -88,6 +88,19 @@ def usd_to_stars_for_withdrawal(amount_usd: float | int) -> int:
   return max(1, math.ceil(amt / STARS_WITHDRAW_USD_PER_STAR))
 
 
+def format_step_progress(step: int, total: int, title: str) -> str:
+  """Формирует дизайновый прогресс-бар шагов оформления заказа."""
+  pct = min(100, max(0, round((step / total) * 100)))
+  bar_len = 14
+  filled = max(1, round((pct / 100) * bar_len)) if step > 0 else 0
+  bar = "▰" * filled + "▱" * (bar_len - filled)
+  return (
+      f"❖ <b>ЭТАП {step:02d} / {total:02d} · {title.upper()}</b>\n"
+      f"<code>{bar}</code> <b>{pct}%</b>\n"
+      f"──────────────────────────\n\n"
+  )
+
+
 class OrderForm(StatesGroup):
   service = State()
   target_username = State()
@@ -119,18 +132,13 @@ USER_MAPPING = {}
 ABANDONED_CHECKOUTS = {}
 CARD_DETAILS = []
 CARD_POINTERS = {}
-CRYPTO_WALLETS = []
-CRYPTO_POINTERS = {}
 BANNER_CACHE = {}
 PENDING_BILLS = {}
 
 # Активные треды / обращения и отслеживание шагов клиентов
-ACTIVE_SEND_THREADS = {}  # client_id -> {"task": asyncio.Task | None, "expires_at": datetime.datetime | None, "closed": bool, "kind": str}
-CLIENT_JOURNEY = {}  # user_id -> dict
-UNPAID_FOLLOWUP_TASKS = {}  # user_id -> asyncio.Task
-CLOSED_TICKETS = set()  # (client_id, ticket_kind)
-UNPAID_ALERT_COUNTER = 0
-UNPAID_ALERT_SENT_KEYS = set()  # (user_id, trigger_key)
+ACTIVE_SEND_THREADS = {}
+CLIENT_JOURNEY = {}
+CLOSED_TICKETS = set()
 
 STEP_RANK = {
     "catalog": 1,
@@ -148,8 +156,8 @@ STEP_LABELS = {
     "target_entered": "3. Ввод данных цели / ссылки",
     "summary": "4. Сводка заказа",
     "payment_menu": "5. Переход к оплате",
-    "payment_method_selected": "10. Выбор способа оплаты / реквизитов",
-    "receipt_requested": "11. Ожидание отправки чека",
+    "payment_method_selected": "6. Выбор способа оплаты / реквизитов",
+    "receipt_requested": "7. Ожидание отправки чека",
 }
 
 router = Router()
@@ -200,17 +208,6 @@ def _init_sqlite_db():
               details TEXT,
               bank TEXT,
               country TEXT,
-              frozen_until TEXT
-          )
-      """
-    )
-    cursor.execute(
-        """
-          CREATE TABLE IF NOT EXISTS crypto_wallets (
-              id INTEGER PRIMARY KEY AUTOINCREMENT,
-              address TEXT,
-              asset TEXT,
-              network TEXT,
               frozen_until TEXT
           )
       """
@@ -326,17 +323,6 @@ async def init_db():
         )
         await conn.execute(
             """
-              CREATE TABLE IF NOT EXISTS crypto_wallets (
-                  id SERIAL PRIMARY KEY,
-                  address TEXT,
-                  asset TEXT,
-                  network TEXT,
-                  frozen_until TEXT
-              )
-          """
-        )
-        await conn.execute(
-            """
               CREATE TABLE IF NOT EXISTS pending_bills (
                   user_id BIGINT PRIMARY KEY,
                   service_name TEXT,
@@ -446,16 +432,6 @@ async def load_persistent_state(bot: Bot | None = None):
             "frozen_until": datetime.datetime.fromisoformat(r["frozen_until"]) if r["frozen_until"] else None,
         })
 
-      w_rows = await conn.fetch("SELECT address, asset, network, frozen_until FROM crypto_wallets")
-      CRYPTO_WALLETS.clear()
-      for r in w_rows:
-        CRYPTO_WALLETS.append({
-            "address": r["address"],
-            "asset": r["asset"],
-            "network": r["network"],
-            "frozen_until": datetime.datetime.fromisoformat(r["frozen_until"]) if r["frozen_until"] else None,
-        })
-
       b_rows = await conn.fetch("SELECT user_id, service_name, total_price, target_username FROM pending_bills")
       PENDING_BILLS.clear()
       for r in b_rows:
@@ -532,17 +508,6 @@ async def load_persistent_state(bot: Bot | None = None):
             "details": details,
             "bank": bank,
             "country": country,
-            "frozen_until": datetime.datetime.fromisoformat(frozen_until) if frozen_until else None,
-        })
-
-      CRYPTO_WALLETS.clear()
-      for address, asset, network, frozen_until in cursor.execute(
-          "SELECT address, asset, network, frozen_until FROM crypto_wallets"
-      ).fetchall():
-        CRYPTO_WALLETS.append({
-            "address": address,
-            "asset": asset,
-            "network": network,
             "frozen_until": datetime.datetime.fromisoformat(frozen_until) if frozen_until else None,
         })
 
@@ -948,7 +913,6 @@ async def unban_user_in_db(user_id: int):
 async def _purge_user_active_processes(bot: Bot, user_id: int):
   """Полное отключение любой обработки пользователя при бане."""
   user_id = int(user_id)
-  _cancel_unpaid_followup(user_id)
   rem_task = ABANDONED_CHECKOUTS.pop(user_id, None)
   if rem_task:
     rem_task.cancel()
@@ -965,8 +929,6 @@ async def _purge_user_active_processes(bot: Bot, user_id: int):
 
   for key in [k for k in CLOSED_TICKETS if k[0] == user_id]:
     CLOSED_TICKETS.discard(key)
-  for key in [k for k in UNPAID_ALERT_SENT_KEYS if k[0] == user_id]:
-    UNPAID_ALERT_SENT_KEYS.discard(key)
   journey = CLIENT_JOURNEY.get(user_id)
   if journey is not None:
     journey["problem_kind"] = None
@@ -1279,53 +1241,6 @@ async def add_card_db(details: str, bank: str, country: str):
       conn.commit()
 
 
-async def add_crypto_wallet_db(address: str, asset: str, network: str):
-  if PG_POOL:
-    async with PG_POOL.acquire() as conn:
-      await conn.execute(
-          "INSERT INTO crypto_wallets (address, asset, network, frozen_until) VALUES ($1, $2, $3, NULL)",
-          address,
-          asset,
-          network,
-      )
-  else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute(
-          "INSERT INTO crypto_wallets (address, asset, network, frozen_until) VALUES (?, ?, ?, NULL)",
-          (address, asset, network),
-      )
-      conn.commit()
-
-
-async def sync_crypto_wallets_db():
-  if PG_POOL:
-    async with PG_POOL.acquire() as conn:
-      async with conn.transaction():
-        await conn.execute("DELETE FROM crypto_wallets")
-        for w in CRYPTO_WALLETS:
-          await conn.execute(
-              "INSERT INTO crypto_wallets (address, asset, network, frozen_until) VALUES ($1, $2, $3, $4)",
-              w["address"],
-              w["asset"],
-              w["network"],
-              w["frozen_until"].isoformat() if w["frozen_until"] else None,
-          )
-  else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute("DELETE FROM crypto_wallets")
-      for w in CRYPTO_WALLETS:
-        conn.execute(
-            "INSERT INTO crypto_wallets (address, asset, network, frozen_until) VALUES (?, ?, ?, ?)",
-            (
-                w["address"],
-                w["asset"],
-                w["network"],
-                w["frozen_until"].isoformat() if w["frozen_until"] else None,
-            ),
-        )
-      conn.commit()
-
-
 async def sync_card_details_db():
   if PG_POOL:
     async with PG_POOL.acquire() as conn:
@@ -1473,9 +1388,9 @@ def _check_manager_forbidden_requisites(text: str) -> str | None:
   return None
 
 
-# === ОТСЛЕЖИВАНИЕ ШАГОВ КЛИЕНТА И НЕОПЛАЧЕННЫХ ЗАКАЗОВ ===
+# === ОТСЛЕЖИВАНИЕ ШАГОВ КЛИЕНТА ===
 async def _has_unpaid_order_or_bill(user_id: int) -> bool:
-  """Проверяет наличие незавершённого заказа / счёта / выбранного пункта каталога без оплаты."""
+  """Проверяет наличие незавершённого заказа / счёта / выбранного пункта каталога без оплаты (для дожима)."""
   if await is_user_banned(user_id, USER_MAPPING.get(user_id)):
     return False
   if user_id in PENDING_BILLS:
@@ -1484,182 +1399,6 @@ async def _has_unpaid_order_or_bill(user_id: int) -> bool:
   if journey and (journey.get("has_unpaid_active") or journey.get("service_selected")):
     return True
   return False
-
-
-def _next_unpaid_ticket_number() -> int:
-  global UNPAID_ALERT_COUNTER
-  UNPAID_ALERT_COUNTER += 1
-  return UNPAID_ALERT_COUNTER
-
-
-def _build_unpaid_screenshot_message(user_id: int, ticket_num: int, reason_note: str | None = None) -> str:
-  j = CLIENT_JOURNEY.get(user_id) or {}
-  pending_bill = PENDING_BILLS.get(user_id)
-  uname = j.get("username") or USER_MAPPING.get(user_id)
-  client_handle = f"@{uname.lstrip('@')}" if uname else f"ID: <code>{user_id}</code>"
-
-  orders_count = 0
-  try:
-    with sqlite3.connect("bot_database.db") as conn:
-      row = conn.execute("SELECT COUNT(*) FROM orders WHERE user_id = ?", (user_id,)).fetchone()
-      if row:
-        orders_count = int(row[0])
-  except Exception:
-    pass
-
-  srv = pending_bill["service_name"] if pending_bill else (j.get("service_name") or "Не выбрана")
-  price_val = pending_bill["total_price"] if pending_bill else j.get("price", 0)
-  price_str = f"{_format_price(price_val)}$" if price_val else "Не указана"
-  stage_str = j.get("step_label") or STEP_LABELS.get(j.get("step") or "catalog", "1. Каталог услуг")
-  order_status_str = "Выставлен счёт" if pending_bill else (j.get("order_status") or "Не оплачен")
-  first_seen_str = j.get("first_seen") or datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
-  last_active_dt = KNOWN_USERS.get(user_id)
-  activity_str = last_active_dt.strftime("%d.%m.%Y %H:%M") if last_active_dt else datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
-  country_str = j.get("country") or "—"
-
-  lines = [
-      "⚠️ <b>Неоплаченный заказ — требуется ведение клиента</b>",
-      f"📦 Обращение #{ticket_num} | Статус: 🟢 <b>Открыто</b>",
-      "",
-      f"• Клиент: {client_handle} (ID: <code>{user_id}</code>)",
-      "• Статус: текущий заказ или счёт не оплачен.",
-      "• Рекомендация: проведите клиента дальше по оплате или свяжитесь с ним.",
-  ]
-  if reason_note:
-    lines.append(f"• Причина: {reason_note}")
-
-  lines.extend([
-      "",
-      "📋 <b>Сводка по клиенту и заказу:</b>",
-      f"• Клиент: {client_handle} | ID: <code>{user_id}</code>",
-      f"• Услуга: <b>{srv}</b>",
-      f"• Этап: <b>{stage_str}</b> | Статус заказа: 🧾 <b>{order_status_str}</b>",
-      f"• Первый вход: <b>{first_seen_str}</b> | Активность: <b>{activity_str}</b>",
-      f"• Заказов в истории: <b>{orders_count}</b>",
-      f"• Страна: <b>{country_str}</b>",
-      f"• Сумма: <b>{price_str}</b>",
-  ])
-  return "\n".join(lines)
-
-
-async def _send_unpaid_order_manager_alert(
-    bot: Bot,
-    user_id: int,
-    trigger_key: str,
-    reason_note: str | None = None,
-    allow_repeat_back: bool = False,
-):
-  """Отправляет уведомление о неоплаченном заказе менеджеру и админу строго один раз за заход на выбор способа оплаты."""
-  if await is_user_banned(user_id, USER_MAPPING.get(user_id)):
-    return
-  if not allow_repeat_back and (user_id, "unpaid") in CLOSED_TICKETS:
-    return
-  dedup_key = (user_id, trigger_key)
-  if dedup_key in UNPAID_ALERT_SENT_KEYS:
-    return
-
-  j = CLIENT_JOURNEY.get(user_id) or {}
-  if not (j.get("service_selected") or j.get("has_unpaid_active") or user_id in PENDING_BILLS):
-    return
-
-  cycle_seq = int(j.get("payment_cycle_seq", 0))
-  cycle_sent_key = (user_id, f"payment_method_alert_cycle_{cycle_seq}")
-  if cycle_sent_key in UNPAID_ALERT_SENT_KEYS:
-    return
-
-  UNPAID_ALERT_SENT_KEYS.add(dedup_key)
-  UNPAID_ALERT_SENT_KEYS.add(cycle_sent_key)
-  j["problem_kind"] = "unpaid"
-  j["has_unpaid_active"] = True
-  await _activate_send_thread(bot, user_id, kind="unpaid")
-
-  ticket_num = _next_unpaid_ticket_number()
-  msg_text = _build_unpaid_screenshot_message(user_id, ticket_num=ticket_num, reason_note=reason_note)
-  kb = _staff_order_or_special_keyboard(user_id, "unpaid")
-
-  for uid in _get_staff_notify_ids():
-    try:
-      if await is_user_banned(user_id, USER_MAPPING.get(user_id)):
-        return
-      await bot.send_message(chat_id=uid, text=msg_text, reply_markup=kb, parse_mode="HTML")
-    except Exception as e:
-      logger.warning(f"Не удалось отправить уведомление о неоплаченном заказе ({uid}): {e}")
-
-
-async def _unpaid_followup_job(bot: Bot, user_id: int, delay_seconds: float = 900.0, cycle_seq: int = 0):
-  try:
-    if delay_seconds > 0:
-      await asyncio.sleep(delay_seconds)
-    if UNPAID_FOLLOWUP_TASKS.get(user_id) is asyncio.current_task():
-      UNPAID_FOLLOWUP_TASKS.pop(user_id, None)
-
-    if await is_user_banned(user_id, USER_MAPPING.get(user_id)):
-      return
-
-    if not await _has_unpaid_order_or_bill(user_id):
-      return
-
-    journey = CLIENT_JOURNEY.get(user_id) or {}
-    if journey.get("step") != "payment_menu":
-      return
-    if int(journey.get("payment_cycle_seq", 0)) != cycle_seq:
-      return
-
-    stage_label = journey.get("step_label") or STEP_LABELS["payment_menu"]
-    await _send_unpaid_order_manager_alert(
-        bot=bot,
-        user_id=user_id,
-        trigger_key=f"payment_method_timeout_15m_cycle_{cycle_seq}",
-        reason_note=f"прошло 15 минут бездействия на этапе выбора способа оплаты («{stage_label}»), оплата не поступила.",
-        allow_repeat_back=True,
-    )
-  except asyncio.CancelledError:
-    pass
-
-
-def _cancel_unpaid_followup(user_id: int):
-  task = UNPAID_FOLLOWUP_TASKS.pop(user_id, None)
-  if task:
-    task.cancel()
-
-
-def _schedule_unpaid_followup(bot: Bot, user_id: int, delay_seconds: float = 900.0, cycle_seq: int = 0):
-  _cancel_unpaid_followup(user_id)
-  UNPAID_FOLLOWUP_TASKS[user_id] = asyncio.create_task(
-      _unpaid_followup_job(bot, user_id, delay_seconds=delay_seconds, cycle_seq=cycle_seq)
-  )
-
-
-async def _handle_payment_method_back_unpaid_alert(bot: Bot, user):
-  """Вызывается при нажатии 'Назад' на этапе выбора способа оплаты — ровно один раз за этот заход."""
-  if not user:
-    return
-  uid = user.id
-  if await is_user_banned(uid, user.username):
-    return
-  j = CLIENT_JOURNEY.get(uid) or {}
-  if j.get("step") != "payment_menu":
-    return
-  if not (j.get("service_selected") or j.get("has_unpaid_active") or uid in PENDING_BILLS):
-    return
-  if j.get("order_status") in {
-      "✅ Оплачено через CryptoBot",
-      "✅ Оплачено звёздами (XTR)",
-      "⏳ Ожидает проверки чека",
-      "⚙️ В работе",
-      "✅ Выполнен",
-  }:
-    return
-  _cancel_unpaid_followup(uid)
-  j["has_unpaid_active"] = True
-  cycle_seq = int(j.get("payment_cycle_seq", 0))
-  await _send_unpaid_order_manager_alert(
-      bot=bot,
-      user_id=uid,
-      trigger_key=f"payment_method_back_cycle_{cycle_seq}",
-      reason_note="клиент нажал «Назад» на этапе выбора способа оплаты без оплаты.",
-      allow_repeat_back=True,
-  )
 
 
 async def track_client_step(
@@ -1695,10 +1434,6 @@ async def track_client_step(
   if rank >= STEP_RANK["summary"]:
     unpaid_flag = True
 
-  payment_cycle_seq = int(prev.get("payment_cycle_seq", 0))
-  if step_key == "payment_menu" and prev.get("step") != "payment_menu":
-    payment_cycle_seq += 1
-
   granted = await _get_active_granted_promo(uid)
 
   CLIENT_JOURNEY[uid] = {
@@ -1721,16 +1456,10 @@ async def track_client_step(
       "problem_kind": problem_kind if problem_kind is not None else prev.get("problem_kind"),
       "problem_query": problem_query if problem_query is not None else prev.get("problem_query"),
       "has_unpaid_active": unpaid_flag,
-      "payment_cycle_seq": payment_cycle_seq,
       "promo_code": granted["promo_code"] if granted else None,
       "discount_pct": int(granted["discount_pct"]) if granted else 0,
       "updated_at": datetime.datetime.now().strftime("%d.%m %H:%M"),
   }
-
-  if step_key == "payment_menu" and unpaid_flag:
-    _schedule_unpaid_followup(bot, uid, delay_seconds=900.0, cycle_seq=payment_cycle_seq)
-  elif step_key != "payment_menu":
-    _cancel_unpaid_followup(uid)
 
 
 def _build_client_journey_summary(user_id: int, order_status_override: str | None = None) -> str:
@@ -1788,7 +1517,7 @@ def _build_client_journey_summary(user_id: int, order_status_override: str | Non
   return "\n".join(lines)
 
 
-# === КЛАВИАТУРЫ ОБРАЩЕНИЙ, ЗАКАЗОВ И НЕПРЕРЫВНОЙ ПЕРЕПИСКИ ===
+# === КЛАВИАТУРЫ ОБРАЩЕНИЙ, ЗАКАЗОВ И НЕПРЫВНОЙ ПЕРЕПИСКИ ===
 def _client_send_thread_keyboard(client_id: int) -> InlineKeyboardMarkup:
   return InlineKeyboardMarkup(
       inline_keyboard=[
@@ -1900,10 +1629,6 @@ def _staff_paid_order_keyboard(client_id: int) -> InlineKeyboardMarkup:
   return _staff_order_or_special_keyboard(client_id, "order")
 
 
-async def _auto_close_send_thread(bot: Bot, client_id: int, delay_seconds: float = 3600.0):
-  return
-
-
 async def _activate_send_thread(bot: Bot, client_id: int, kind: str = "send"):
   if await is_user_banned(client_id, USER_MAPPING.get(client_id)):
     return
@@ -2000,8 +1725,6 @@ async def _issue_bill_to_client(
 
   journey = CLIENT_JOURNEY.get(target_user_id)
   if journey is not None:
-    cycle_seq = int(journey.get("payment_cycle_seq", 0)) + 1
-    journey["payment_cycle_seq"] = cycle_seq
     journey["step"] = "payment_menu"
     journey["step_label"] = STEP_LABELS["payment_menu"]
     journey["service_name"] = service_name
@@ -2012,10 +1735,6 @@ async def _issue_bill_to_client(
     journey["has_unpaid_active"] = True
     journey["service_selected"] = True
     journey["order_status"] = "⏳ Ожидает оплаты счёта"
-  else:
-    cycle_seq = 1
-
-  _schedule_unpaid_followup(bot, target_user_id, delay_seconds=900.0, cycle_seq=cycle_seq)
 
   if promo_code and discount_pct > 0 and base_amount > final_amount:
     price_line = (
@@ -2140,23 +1859,29 @@ def _format_amount_with_promo(ctx: dict) -> str:
 
 
 def _build_payment_keyboard() -> InlineKeyboardMarkup:
-  return InlineKeyboardMarkup(
-      inline_keyboard=[
-          [
-              InlineKeyboardButton(text="💳 Рубли (RUB)", callback_data="pay_currency_RUB", style="primary"),
-              InlineKeyboardButton(text="💳 Гривны (UAH)", callback_data="pay_currency_UAH", style="danger"),
-          ],
-          [
-              InlineKeyboardButton(text="💳 Тенге (KZT)", callback_data="pay_currency_KZT", style="primary"),
-          ],
-          [InlineKeyboardButton(text="⭐️ Оплата звёздами", callback_data="pay_stars", style="primary")],
-          [InlineKeyboardButton(text="🤖 Оплата через CryptoBot", callback_data="pay_cryptobot", style="primary")],
-          [InlineKeyboardButton(text="🪙 Реквизиты (Крипта)", callback_data="crypto_expert", style="danger")],
-          [InlineKeyboardButton(text="🎟 Промокод", callback_data="enter_promocode", style="primary")],
-          [InlineKeyboardButton(text="💬 Нужна помощь", callback_data="payment_help_manager", style="primary")],
-          [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_from_payment", style="danger")],
-      ]
-  )
+  rows: list[list[InlineKeyboardButton]] = []
+
+  card_buttons: list[InlineKeyboardButton] = []
+  card_options = [
+      ("RUB", "💳 Рубли (RUB)", "primary"),
+      ("UAH", "💳 Гривны (UAH)", "danger"),
+      ("KZT", "💳 Тенге (KZT)", "primary"),
+      ("BYN", "💳 BYN", "danger"),
+  ]
+  for curr_code, label, style in card_options:
+    if has_active_card_for_currency(curr_code):
+      card_buttons.append(InlineKeyboardButton(text=label, callback_data=f"pay_currency_{curr_code}", style=style))
+
+  for i in range(0, len(card_buttons), 2):
+    rows.append(card_buttons[i : i + 2])
+
+  rows.append([InlineKeyboardButton(text="⭐️ Оплата звёздами", callback_data="pay_stars", style="primary")])
+  rows.append([InlineKeyboardButton(text="🤖 CryptoBot", callback_data="pay_cryptobot", style="primary")])
+  rows.append([InlineKeyboardButton(text="🎟 Промокод", callback_data="enter_promocode", style="primary")])
+  rows.append([InlineKeyboardButton(text="💬 Нужна помощь", callback_data="payment_help_manager", style="primary")])
+  rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_from_payment", style="danger")])
+
+  return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # === MIDDLEWARE ДЛЯ ПРОВЕРКИ БАНА ===
@@ -2193,33 +1918,22 @@ CURRENCY_CONFIG = {
     "KZT": {"country": "Казахстан", "name": "Тенге (KZT)", "symbol": "₸"},
 }
 
-# === КРИПТОСЕТИ ===
-CRYPTO_NETWORKS = {
-    "trc20": {
-        "name": "USDT (TRC-20)",
-        "asset": "USDT",
-        "network": "TRC-20",
-    },
-    "bep20": {
-        "name": "USDT (BEP-20)",
-        "asset": "USDT",
-        "network": "BEP-20",
-    },
-    "ton": {
-        "name": "USDT (TON)",
-        "asset": "USDT",
-        "network": "TON",
-    },
-    "btc": {
-        "name": "Bitcoin (BTC)",
-        "asset": "BTC",
-        "network": "Bitcoin",
-    },
-}
 
-
-def _normalize_network(net_str: str) -> str:
-  return re.sub(r"[^a-z0-9]", "", net_str.lower())
+def has_active_card_for_currency(curr_code: str) -> bool:
+  """Проверяет, есть ли хотя бы одна активная (не зафриженная) карта под данную валюту/страну."""
+  config = CURRENCY_CONFIG.get(curr_code)
+  if not config:
+    return False
+  country = config["country"]
+  now = datetime.datetime.now()
+  for card in CARD_DETAILS:
+    if card["country"].lower() == country.lower():
+      if card["frozen_until"] and card["frozen_until"] > now:
+        continue
+      if card["frozen_until"] and card["frozen_until"] <= now:
+        card["frozen_until"] = None
+      return True
+  return False
 
 
 def get_next_card(country: str):
@@ -2240,41 +1954,6 @@ def get_next_card(country: str):
   chosen_card = active[index]
   CARD_POINTERS[country] = (index + 1) % len(active)
   return chosen_card
-
-
-def _find_matching_wallets(net_key: str):
-  net_info = CRYPTO_NETWORKS.get(net_key)
-  if not net_info:
-    return []
-  target_net = _normalize_network(net_info["network"])
-  target_asset = net_info["asset"].upper()
-  now = datetime.datetime.now()
-  active = []
-  for wallet in CRYPTO_WALLETS:
-    w_net = _normalize_network(wallet["network"])
-    w_asset = wallet["asset"].upper()
-    matched = (w_net == target_net and w_asset == target_asset) or (
-        net_key == "ton" and w_net == "ton" and w_asset == "USDT"
-    )
-    if matched:
-      if wallet["frozen_until"] and wallet["frozen_until"] > now:
-        continue
-      if wallet["frozen_until"] and wallet["frozen_until"] <= now:
-        wallet["frozen_until"] = None
-      active.append(wallet)
-  return active
-
-
-def get_next_crypto_wallet(net_key: str):
-  active = _find_matching_wallets(net_key)
-  if not active:
-    return None
-  if net_key not in CRYPTO_POINTERS:
-    CRYPTO_POINTERS[net_key] = 0
-  index = CRYPTO_POINTERS[net_key] % len(active)
-  chosen = active[index]
-  CRYPTO_POINTERS[net_key] = (index + 1) % len(active)
-  return chosen
 
 
 async def get_exchange_rate(target_currency: str) -> float:
@@ -2299,20 +1978,16 @@ async def get_exchange_rate(target_currency: str) -> float:
   return fallback_rates.get(target_currency, 1.0)
 
 
-# === РЕПУТАЦИЯ ===
-REPUTATION_ANCHOR_DATE: datetime.date | None = None
+# === ГАРАНТИЯ И ПОКАЗАТЕЛИ ===
+REPUTATION_ANCHOR_DATE = datetime.date(2026, 12, 1)
 
 
 def get_reputation_stats():
-  global REPUTATION_ANCHOR_DATE
   current_date = datetime.date.today()
-  if REPUTATION_ANCHOR_DATE is None:
-    REPUTATION_ANCHOR_DATE = current_date
   days_passed = max(0, (current_date - REPUTATION_ANCHOR_DATE).days)
-  completed = 7248 + days_passed * 237
-  rng = random.Random(current_date.toordinal())
-  in_progress = rng.randint(104, 238)
-  new_requests = rng.randint(212, 396)
+  completed = 7248 + days_passed * 256
+  in_progress = random.randint(109, 203)
+  new_requests = random.randint(246, 317)
   return completed, in_progress, new_requests
 
 
@@ -2465,7 +2140,7 @@ async def show_main_menu(event: Message | CallbackQuery, state: FSMContext):
           [InlineKeyboardButton(text="🛒 Заказать", callback_data="catalog_services", style="primary")],
           [
               InlineKeyboardButton(text="📦 В работе", callback_data="my_orders", style="danger"),
-              InlineKeyboardButton(text="📊 Репутация", callback_data="about_service", style="danger"),
+              InlineKeyboardButton(text="🛡 Гарантия", callback_data="about_service", style="danger"),
           ],
           [InlineKeyboardButton(text="💬 Поддержка", callback_data="contact_admin", style="primary")],
       ]
@@ -2492,7 +2167,9 @@ async def _render_target_step(event: Message | CallbackQuery, state: FSMContext)
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_catalog_keep_data", style="danger")]]
     )
+    progress_hdr = format_step_progress(2, 4, "Описание задачи")
     text = (
+        f"{progress_hdr}"
         f"🛠 Услуга: <b>{service_name}</b>\n\n"
         f"📝 <b>Описание задачи</b>\n\n"
         f"Опишите задачу следующим сообщением:{hint}"
@@ -2511,7 +2188,9 @@ async def _render_target_step(event: Message | CallbackQuery, state: FSMContext)
   keyboard = InlineKeyboardMarkup(
       inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_catalog_keep_data", style="danger")]]
   )
+  progress_hdr = format_step_progress(2, 5, "Данные цели")
   text = (
+      f"{progress_hdr}"
       f"⚡️ Услуга: <b>{service_name} ({_format_price(price)}$)</b>\n\n"
       f"🎯 <b>Данные цели</b>\n\n"
       f"{target_prompt}{hint}"
@@ -2529,7 +2208,9 @@ async def _render_special_link_step(event: Message | CallbackQuery, state: FSMCo
   keyboard = InlineKeyboardMarkup(
       inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_special_desc", style="danger")]]
   )
+  progress_hdr = format_step_progress(3, 4, "Ссылка на цель")
   text = (
+      f"{progress_hdr}"
       f"🛠 Услуга: <b>{service_name}</b>\n\n"
       f"📝 <b>Описание задачи:</b> {saved_task}\n\n"
       f"🔗 <b>Ссылка на цель</b>\n\n"
@@ -2550,7 +2231,9 @@ async def _render_special_confirm_step(event: Message | CallbackQuery, state: FS
           [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_special_link", style="danger")],
       ]
   )
+  progress_hdr = format_step_progress(4, 4, "Подтверждение заявки")
   text = (
+      f"{progress_hdr}"
       f"🛠 <b>{service_name}</b>\n\n"
       f"📝 <b>Описание задачи:</b> {task_desc}\n"
       f"🔗 <b>Ссылка на цель:</b> <code>{link}</code>\n\n"
@@ -2562,7 +2245,9 @@ async def _render_special_confirm_step(event: Message | CallbackQuery, state: FS
 async def _render_summary_step(event: Message | CallbackQuery, state: FSMContext):
   updated_data = await state.get_data()
   ctx = await _get_payment_context(event.from_user.id, state)
+  progress_hdr = format_step_progress(3, 5, "Сводка заказа")
   summary_text = (
+      f"{progress_hdr}"
       "✨ <b>Сводка заказа:</b>\n\n"
       f"• Услуга: <b>{updated_data.get('service_name')}</b>\n"
       f"{get_order_details_text(updated_data)}"
@@ -2641,7 +2326,6 @@ async def process_promocode_input(message: Message, state: FSMContext):
       inline_keyboard=[[InlineKeyboardButton(text="⬅️ Вернуться к заказу", callback_data="back_to_payment_step", style="danger")]]
   )
 
-  # Промокод должен быть одним словом и существовать в списке валидных промокодов
   if not raw_code or len(raw_code.split()) != 1:
     await render_step(
         message,
@@ -2664,7 +2348,6 @@ async def process_promocode_input(message: Message, state: FSMContext):
     )
     return
 
-  # Строго на первый заказ и строго один раз для каждого клиента
   if await _user_has_any_order_db(user.id):
     await render_step(
         message,
@@ -2710,7 +2393,6 @@ async def process_promocode_input(message: Message, state: FSMContext):
     )
     return
 
-  # Защита от дублирования заявки в ожидании
   for req in PENDING_PROMO_REQUESTS.values():
     if req["user_id"] == user.id and req["status"] == "pending":
       await render_step(
@@ -2829,7 +2511,6 @@ async def cb_promo_approve(callback: CallbackQuery):
   base_amount = float(req["base_amount"])
   discounted_price = _calculate_discounted_price(base_amount, discount_pct)
 
-  # Обновляем PENDING_BILLS (если выставлен счёт)
   if client_id in PENDING_BILLS:
     PENDING_BILLS[client_id]["base_price"] = base_amount
     PENDING_BILLS[client_id]["total_price"] = discounted_price
@@ -2837,7 +2518,6 @@ async def cb_promo_approve(callback: CallbackQuery):
     PENDING_BILLS[client_id]["discount_pct"] = discount_pct
     await save_pending_bill_db(client_id, PENDING_BILLS[client_id])
 
-  # Обновляем FSM клиента (если активен)
   if DP_INSTANCE:
     try:
       fsm_key = StorageKey(bot_id=callback.bot.id, chat_id=client_id, user_id=client_id)
@@ -3083,7 +2763,7 @@ async def cmd_aid_problem_clients(message: Message):
     p_kind = j.get("problem_kind")
     srv_low = (j.get("service_name") or "").lower()
     is_special = p_kind == "special" or "особый заказ" in srv_low
-    is_problem = p_kind in {"payment", "support", "special", "unpaid"} or is_special
+    is_problem = p_kind in {"payment", "support", "special"} or is_special
     if not is_problem:
       continue
 
@@ -3091,7 +2771,6 @@ async def cmd_aid_problem_clients(message: Message):
         "special": "🛠 Особый заказ",
         "payment": "💳 Проблема с оплатой",
         "support": "💬 Поддержка",
-        "unpaid": "⏳ Неоплаченный заказ",
     }
     kind_label = kind_map.get(p_kind, "🛠 Особый заказ" if is_special else "⚠️ Обращение")
     badge = _format_user_badge(uid, j.get("username"))
@@ -3481,9 +3160,7 @@ async def cb_staff_close_ticket(callback: CallbackQuery, state: FSMContext):
     return
 
   await state.clear()
-  if kind != "unpaid":
-    CLOSED_TICKETS.add((client_id, kind))
-  _cancel_unpaid_followup(client_id)
+  CLOSED_TICKETS.add((client_id, kind))
   PENDING_BILLS.pop(client_id, None)
   await delete_pending_bill_db(client_id)
   journey = CLIENT_JOURNEY.get(client_id)
@@ -3580,48 +3257,6 @@ async def cb_staff_set_order_completed(callback: CallbackQuery):
       f"✅ Статус заказа клиента <code>{client_id}</code> ({services_label}) обновлён на <b>Выполнен</b>.",
       parse_mode="HTML",
   )
-
-
-# === КНОПКИ УПРАВЛЕНИЯ НЕОПЛАЧЕННЫМИ ЗАКАЗАМИ У МЕНЕДЖЕРА / АДМИНА ===
-@router.callback_query(F.data.startswith("staff_reply_unpaid_"))
-async def cb_staff_reply_unpaid(callback: CallbackQuery, state: FSMContext):
-  if not is_manager_authorized(callback.from_user.id):
-    return
-  try:
-    client_id = int(callback.data.split("_")[-1])
-  except ValueError:
-    return
-  await callback.answer()
-  await state.set_state(StaffQuickReplyForm.waiting_reply)
-  await state.update_data(target_client_id=client_id, ticket_kind="unpaid")
-  await callback.message.reply(
-      f"✍️ Введите сообщение для клиента <code>{client_id}</code> по неоплаченному заказу:\n\n{_staff_commands_cheat_sheet()}",
-      reply_markup=_cancel_button_keyboard(),
-      parse_mode="HTML",
-  )
-
-
-@router.callback_query(F.data.startswith("staff_cancel_unpaid_"))
-async def cb_staff_cancel_unpaid(callback: CallbackQuery, state: FSMContext):
-  if not is_manager_authorized(callback.from_user.id):
-    return
-  try:
-    client_id = int(callback.data.split("_")[-1])
-  except ValueError:
-    return
-  await state.clear()
-  _cancel_unpaid_followup(client_id)
-  PENDING_BILLS.pop(client_id, None)
-  await delete_pending_bill_db(client_id)
-  journey = CLIENT_JOURNEY.get(client_id)
-  if journey is not None:
-    journey["has_unpaid_active"] = False
-  await callback.answer("Отменено.")
-  try:
-    await callback.message.edit_reply_markup(reply_markup=None)
-  except Exception:
-    pass
-  await callback.message.reply(f"❌ Неоплаченный заказ / лид клиента <code>{client_id}</code> отменён.", parse_mode="HTML")
 
 
 @router.message(Command("work"))
@@ -3783,23 +3418,6 @@ async def cmd_clear_cache(message: Message):
   await message.reply("✅ Кеш баннеров успешно очищен.")
 
 
-def _parse_wallet_args(raw: str):
-  parts = raw.strip().split()
-  if len(parts) < 3:
-    return None
-  address = parts[0]
-  asset = parts[1].upper()
-  network = " ".join(parts[2:])
-  return address, asset, network
-
-
-def _is_crypto_asset_and_network(asset: str, network: str) -> bool:
-  known_assets = {"USDT", "TON", "BTC", "BITCOIN", "ETH", "LTC"}
-  norm_net = _normalize_network(network)
-  known_nets = {"trc20", "bep20", "ton", "btc", "bitcoin", "erc20", "sol", "solana"}
-  return asset.upper() in known_assets or norm_net in known_nets
-
-
 @router.message(Command("add"))
 async def cmd_add_requisites(message: Message):
   if not is_admin_authorized(message.from_user.id):
@@ -3808,82 +3426,46 @@ async def cmd_add_requisites(message: Message):
   if len(args) < 2:
     await message.reply(
         "❌ Использование:\n"
-        "• Крипта: `/add UQDwk7PZoWr0zHv-BItBEGxnq4uyj81z6BlIw74heDgF-Shd USDT TON`\n"
-        "• Крипта: `/add TYd1ekJgTHnFfgAVYXsi7689GaG5oZN3Xe USDT TRC-20`\n"
         "• Карта/СБП: `/add +79990001122 ОзонБанк Россия`",
         parse_mode="Markdown",
     )
     return
 
-  parsed = _parse_wallet_args(args[1])
-  if not parsed:
-    await message.reply("❌ Неверный формат.")
+  parts = args[1].strip().split()
+  if len(parts) < 3:
+    await message.reply("❌ Неверный формат. Пример: `/add +79990001122 ОзонБанк Россия`", parse_mode="Markdown")
     return
-  first, second, rest = parsed
 
-  if _is_crypto_asset_and_network(second, rest):
-    CRYPTO_WALLETS.append({
-        "address": first,
-        "asset": second,
-        "network": rest,
-        "frozen_until": None,
-    })
-    await add_crypto_wallet_db(first, second, rest)
-    await message.reply(
-        f"✅ Криптореквизиты добавлены!\n🪙 {second} | 🌐 {rest}\n<code>{first}</code>",
-        parse_mode="HTML",
-    )
-  else:
-    parts = args[1].split()
-    country = parts[-1]
-    bank = parts[-2]
-    details = " ".join(parts[:-2])
-    CARD_DETAILS.append({
-        "details": details,
-        "bank": bank,
-        "country": country,
-        "frozen_until": None,
-    })
-    await add_card_db(details, bank, country)
-    await message.reply(
-        f"✅ Реквизиты добавлены!\n🌍 {country} | 🏦 {bank}\n<code>{details}</code>",
-        parse_mode="HTML",
-    )
+  country = parts[-1]
+  bank = parts[-2]
+  details = " ".join(parts[:-2])
+  CARD_DETAILS.append({
+      "details": details,
+      "bank": bank,
+      "country": country,
+      "frozen_until": None,
+  })
+  await add_card_db(details, bank, country)
+  await message.reply(
+      f"✅ Реквизиты добавлены!\n🌍 {country} | 🏦 {bank}\n<code>{details}</code>",
+      parse_mode="HTML",
+  )
 
 
 @router.message(Command("delete"))
 async def cmd_delete_requisites(message: Message):
   if not is_admin_authorized(message.from_user.id):
     return
-  global CARD_DETAILS, CRYPTO_WALLETS
+  global CARD_DETAILS
   args = message.text.split(maxsplit=1)
   if len(args) < 2:
-    await message.reply("❌ Использование: `/delete <реквизиты/адрес> <валюта/банк> <сеть/страна>`", parse_mode="Markdown")
+    await message.reply("❌ Использование: `/delete <реквизиты> <банк> <страна>`", parse_mode="Markdown")
     return
-  parsed = _parse_wallet_args(args[1])
-  if not parsed:
-    await message.reply("❌ Неверный формат.")
+  parts = args[1].strip().split()
+  if len(parts) < 3:
+    await message.reply("❌ Неверный формат.", parse_mode="Markdown")
     return
-  first, second, rest = parsed
 
-  if _is_crypto_asset_and_network(second, rest):
-    target_net = _normalize_network(rest)
-    initial_len = len(CRYPTO_WALLETS)
-    CRYPTO_WALLETS = [
-        w
-        for w in CRYPTO_WALLETS
-        if not (
-            w["address"] == first
-            and w["asset"].upper() == second
-            and _normalize_network(w["network"]) == target_net
-        )
-    ]
-    if len(CRYPTO_WALLETS) < initial_len:
-      await sync_crypto_wallets_db()
-      await message.reply("✅ Криптореквизиты удалены.")
-      return
-
-  parts = args[1].split()
   country = parts[-1]
   bank = parts[-2]
   details = " ".join(parts[:-2])
@@ -3906,33 +3488,14 @@ async def cmd_freeze_requisites(message: Message):
     return
   args = message.text.split(maxsplit=1)
   if len(args) < 2:
-    await message.reply("❌ Использование: `/freeze <реквизиты/адрес> <валюта/банк> <сеть/страна>`", parse_mode="Markdown")
+    await message.reply("❌ Использование: `/freeze <реквизиты> <банк> <страна>`", parse_mode="Markdown")
     return
-  parsed = _parse_wallet_args(args[1])
-  if not parsed:
-    await message.reply("❌ Неверный формат.")
+  parts = args[1].strip().split()
+  if len(parts) < 3:
+    await message.reply("❌ Неверный формат.", parse_mode="Markdown")
     return
-  first, second, rest = parsed
+
   until_dt = datetime.datetime.now() + datetime.timedelta(hours=24)
-
-  if _is_crypto_asset_and_network(second, rest):
-    target_net = _normalize_network(rest)
-    found = False
-    for w in CRYPTO_WALLETS:
-      if (
-          w["address"] == first
-          and w["asset"].upper() == second
-          and _normalize_network(w["network"]) == target_net
-      ):
-        w["frozen_until"] = until_dt
-        found = True
-        break
-    if found:
-      await sync_crypto_wallets_db()
-      await message.reply("✅ Криптореквизиты зафрижены на 24 часа.")
-      return
-
-  parts = args[1].split()
   country = parts[-1]
   bank = parts[-2]
   details = " ".join(parts[:-2])
@@ -3956,7 +3519,6 @@ async def cmd_list_requisites(message: Message):
 
   now = datetime.datetime.now()
   cards_changed = False
-  wallets_changed = False
 
   active_cards = []
   frozen_cards = []
@@ -3970,29 +3532,14 @@ async def cmd_list_requisites(message: Message):
         cards_changed = True
       active_cards.append(card)
 
-  active_wallets = []
-  frozen_wallets = []
-  for wallet in CRYPTO_WALLETS:
-    frozen_until = wallet.get("frozen_until")
-    if frozen_until and frozen_until > now:
-      frozen_wallets.append((wallet, frozen_until))
-    else:
-      if frozen_until is not None:
-        wallet["frozen_until"] = None
-        wallets_changed = True
-      active_wallets.append(wallet)
-
   if cards_changed:
     await sync_card_details_db()
-  if wallets_changed:
-    await sync_crypto_wallets_db()
 
   users_in_db_count, bans_count = await get_users_and_bans_counts()
 
   lines = [
       "📋 <b>Реестр реквизитов</b>",
       f"• Активных карт/СБП: <b>{len(active_cards)}</b> | Заморожено: <b>{len(frozen_cards)}</b>",
-      f"• Активных криптокошельков: <b>{len(active_wallets)}</b> | Заморожено: <b>{len(frozen_wallets)}</b>",
       f"• Пользователей в базе: <b>{users_in_db_count}</b> (банов: <b>{bans_count}</b>)\n",
       "━━━━━━━━━━━━━━━━━━━━",
       "💳 <b>Актуальные карты / СБП / номера:</b>",
@@ -4004,39 +3551,19 @@ async def cmd_list_requisites(message: Message):
     lines.append("  <i>Нет активных реквизитов.</i>")
 
   lines.append("\n━━━━━━━━━━━━━━━━━━━━")
-  lines.append("🪙 <b>Актуальные криптокошельки:</b>")
-  if active_wallets:
-    for idx, w in enumerate(active_wallets, start=1):
-      lines.append(f"  {idx}. 🪙 <b>{w['asset']}</b> · 🌐 <b>{w['network']}</b>\n      └ <code>{w['address']}</code>")
-  else:
-    lines.append("  <i>Нет активных кошельков.</i>")
-
-  lines.append("\n━━━━━━━━━━━━━━━━━━━━")
   lines.append("❄️ <b>Зафриженные на 24 часа:</b>")
-  has_frozen = bool(frozen_cards or frozen_wallets)
-  if not has_frozen:
+  if not frozen_cards:
     lines.append("  <i>Нет зафриженных реквизитов.</i>")
   else:
-    if frozen_cards:
-      lines.append("  💳 <i>Карты / СБП / номера:</i>")
-      for idx, (c, until_dt) in enumerate(frozen_cards, start=1):
-        rem = until_dt - now
-        rem_hours = max(1, int(rem.total_seconds() // 3600))
-        rem_mins = int((rem.total_seconds() % 3600) // 60)
-        lines.append(
-            f"    {idx}. 🌍 <b>{c['country']}</b> · 🏦 <b>{c['bank']}</b> — <code>{c['details']}</code>\n"
-            f"        └ до {until_dt.strftime('%d.%m %H:%M')} (ост. {rem_hours}ч {rem_mins}м)"
-        )
-    if frozen_wallets:
-      lines.append("  🪙 <i>Крипта:</i>")
-      for idx, (w, until_dt) in enumerate(frozen_wallets, start=1):
-        rem = until_dt - now
-        rem_hours = max(1, int(rem.total_seconds() // 3600))
-        rem_mins = int((rem.total_seconds() % 3600) // 60)
-        lines.append(
-            f"    {idx}. 🪙 <b>{w['asset']}</b> · 🌐 <b>{w['network']}</b> — <code>{w['address']}</code>\n"
-            f"        └ до {until_dt.strftime('%d.%m %H:%M')} (ост. {rem_hours}ч {rem_mins}м)"
-        )
+    lines.append("  💳 <i>Карты / СБП / номера:</i>")
+    for idx, (c, until_dt) in enumerate(frozen_cards, start=1):
+      rem = until_dt - now
+      rem_hours = max(1, int(rem.total_seconds() // 3600))
+      rem_mins = int((rem.total_seconds() % 3600) // 60)
+      lines.append(
+          f"    {idx}. 🌍 <b>{c['country']}</b> · 🏦 <b>{c['bank']}</b> — <code>{c['details']}</code>\n"
+          f"        └ до {until_dt.strftime('%d.%m %H:%M')} (ост. {rem_hours}ч {rem_mins}м)"
+      )
 
   await message.reply("\n".join(lines), parse_mode="HTML")
 
@@ -4214,7 +3741,8 @@ async def cmd_order(message: Message, state: FSMContext):
     KNOWN_USERS[user_id] = datetime.datetime.now()
   await track_client_step(message.bot, message.from_user, "catalog")
   await state.set_state(OrderForm.service)
-  text = "🛒 <b>Каталог услуг</b>\n\nВыберите подходящий вариант из списка ниже:"
+  progress_hdr = format_step_progress(1, 5, "Выбор услуги")
+  text = f"{progress_hdr}🛒 <b>Каталог услуг</b>\n\nВыберите подходящий вариант из списка ниже:"
   await render_step(message, state, "catalog.jpg", text, _build_catalog_keyboard())
 
 
@@ -4245,7 +3773,7 @@ async def cmd_reputation_msg(message: Message, state: FSMContext):
   await track_user(message.from_user)
   completed, in_progress, new_requests = get_reputation_stats()
   text = (
-      "📊 <b>Репутация сервиса</b>\n\n"
+      "🛡 <b>Гарантия сервиса</b>\n\n"
       f"• Успешно выполнено задач: <b>{completed:,}</b>\n"
       f"• В активной работе: <b>{in_progress}</b>\n"
       f"• Новых заявок сегодня: <b>{new_requests}</b>\n\n"
@@ -4264,7 +3792,6 @@ async def back_home(callback: CallbackQuery, state: FSMContext):
   if task:
     task.cancel()
   await delete_abandoned_reminder_db(user_id)
-  _cancel_unpaid_followup(user_id)
   await show_main_menu(callback, state)
 
 
@@ -4272,7 +3799,7 @@ async def back_home(callback: CallbackQuery, state: FSMContext):
 async def show_reputation(callback: CallbackQuery, state: FSMContext):
   completed, in_progress, new_requests = get_reputation_stats()
   text = (
-      "📊 <b>Репутация сервиса</b>\n\n"
+      "🛡 <b>Гарантия сервиса</b>\n\n"
       f"• Успешно выполнено задач: <b>{completed:,}</b>\n"
       f"• В активной работе: <b>{in_progress}</b>\n"
       f"• Новых заявок сегодня: <b>{new_requests}</b>\n\n"
@@ -4439,7 +3966,8 @@ async def process_start_order(callback: CallbackQuery, state: FSMContext):
   await track_client_step(callback.bot, callback.from_user, "catalog")
 
   await state.set_state(OrderForm.service)
-  text = "🛒 <b>Каталог услуг</b>\n\nВыберите подходящий вариант из списка ниже:"
+  progress_hdr = format_step_progress(1, 5, "Выбор услуги")
+  text = f"{progress_hdr}🛒 <b>Каталог услуг</b>\n\nВыберите подходящий вариант из списка ниже:"
   await render_step(callback, state, "catalog.jpg", text, _build_catalog_keyboard())
 
 
@@ -4448,7 +3976,8 @@ async def back_to_catalog_keep_data(callback: CallbackQuery, state: FSMContext):
   """Возврат в каталог из шага ввода цели/описания с сохранением уже введённых данных в FSM."""
   await state.set_state(OrderForm.service)
   await track_client_step(callback.bot, callback.from_user, "catalog")
-  text = "🛒 <b>Каталог услуг</b>\n\nВыберите подходящий вариант из списка ниже:"
+  progress_hdr = format_step_progress(1, 5, "Выбор услуги")
+  text = f"{progress_hdr}🛒 <b>Каталог услуг</b>\n\nВыберите подходящий вариант из списка ниже:"
   await render_step(callback, state, "catalog.jpg", text, _build_catalog_keyboard())
 
 
@@ -4477,13 +4006,13 @@ async def back_to_target_step(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "back_from_payment")
 async def back_from_payment(callback: CallbackQuery, state: FSMContext):
   """Последовательный возврат с экрана оплаты на предыдущий шаг (сводку заказа или каталог)."""
-  await _handle_payment_method_back_unpaid_alert(callback.bot, callback.from_user)
   data = await state.get_data()
   if data.get("service_name") and data.get("target_username"):
     await _render_summary_step(callback, state)
     return
   await state.set_state(OrderForm.service)
-  text = "🛒 <b>Каталог услуг</b>\n\nВыберите подходящий вариант из списка ниже:"
+  progress_hdr = format_step_progress(1, 5, "Выбор услуги")
+  text = f"{progress_hdr}🛒 <b>Каталог услуг</b>\n\nВыберите подходящий вариант из списка ниже:"
   await render_step(callback, state, "catalog.jpg", text, _build_catalog_keyboard())
 
 
@@ -4689,16 +4218,17 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
       delayed_abandoned_cart_reminder(callback.bot, user_id, delay_seconds=1200.0)
   )
 
-  promo_line = ""
   if ctx.get("promo_code") and int(ctx.get("discount_pct") or 0) > 0:
     promo_line = f"\n🎟 Промокод <b>{ctx['promo_code']}</b> (-{ctx['discount_pct']}%): {_format_amount_with_promo(ctx)}"
   else:
     promo_line = f"\nК оплате: <b>{_format_price(total_price)}$</b>"
 
+  progress_hdr = format_step_progress(4, 5, "Способ оплаты")
   payment_text = (
-      "⏳ <b>Оплата заказа</b>\n"
-      "Время на завершение: <b><u>20:00</u></b>\n\n"
-      f"💳 <b>Выберите способ оплаты</b>{promo_line}"
+      f"{progress_hdr}"
+      "💳 <b>Оплата заказа</b>\n"
+      "Выберите удобный способ оплаты ниже 👇\n"
+      f"{promo_line}"
   )
   await render_step(callback, state, "payment.jpg", payment_text, _build_payment_keyboard())
 
@@ -4769,7 +4299,6 @@ async def process_stars_successful_payment(message: Message, state: FSMContext):
 
   user = message.from_user
   await track_user(user)
-  _cancel_unpaid_followup(user.id)
   task = ABANDONED_CHECKOUTS.pop(user.id, None)
   if task:
     task.cancel()
@@ -4827,6 +4356,12 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
   config = CURRENCY_CONFIG.get(curr_code, {"country": "Россия", "name": "Рубли", "symbol": "₽"})
   country = config["country"]
 
+  card = get_next_card(country)
+  if not card:
+    await callback.answer("Данный способ оплаты сейчас недоступен.", show_alert=True)
+    await process_go_to_payment(callback, state)
+    return
+
   ctx = await _get_payment_context(callback.from_user.id, state)
   total_price = ctx["total_price"]
   await track_client_step(
@@ -4842,26 +4377,10 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
   rate = await get_exchange_rate(curr_code)
   local_amount = round(total_price * rate)
 
-  card = get_next_card(country)
-  if not card:
-    text = (
-        f"❌ <b>Реквизиты временно недоступны</b>\n\n"
-        f"Сейчас реквизиты для оплаты в <b>{config['name']}</b> временно недоступны, мы решаем эту проблему. "
-        f"Оплатите другим способом (звёзды, CryptoBot или криптовалюта) 👇"
-    )
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="⭐️ Оплата звёздами", callback_data="pay_stars", style="primary")],
-            [InlineKeyboardButton(text="🤖 Оплата через CryptoBot", callback_data="pay_cryptobot", style="primary")],
-            [InlineKeyboardButton(text="🪙 Реквизиты (Крипта)", callback_data="crypto_expert", style="danger")],
-            [InlineKeyboardButton(text="⬅️ Назад", callback_data="go_to_payment", style="danger")],
-        ]
-    )
-    await render_step(callback, state, "payment.jpg", text, keyboard)
-    return
-
+  progress_hdr = format_step_progress(5, 5, "Перевод по реквизитам")
   if curr_code == "RUB":
     text = (
+        f"{progress_hdr}"
         f"💳 <b>Оплата ({config['name']})</b>\n\n"
         f"• Итого к оплате: <b>{local_amount:,} {config['symbol']}</b> <i>({_format_amount_with_promo(ctx)})</i>\n\n"
         f"💡 Сделайте банковский перевод на реквизиты ниже. Перевод необходимо совершить именно в <b>российских рублях (RUB)</b> — этот вариант также действует для оплаты из Беларуси.\n\n"
@@ -4871,6 +4390,7 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
     )
   else:
     text = (
+        f"{progress_hdr}"
         f"💳 <b>Оплата ({config['name']})</b>\n\n"
         f"• Итого к оплате: <b>{local_amount:,} {config['symbol']}</b> <i>({_format_amount_with_promo(ctx)})</i>\n\n"
         f"💡 Просто совершите банковский перевод на эти реквизиты:\n\n"
@@ -4943,8 +4463,10 @@ async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
           [InlineKeyboardButton(text="⬅️ Назад", callback_data="go_to_payment", style="danger")],
       ]
   )
+  progress_hdr = format_step_progress(5, 5, "Оплата через CryptoBot")
   text = (
-      f"🤖 <b>Оплата через CryptoBot</b>\n\n"
+      f"{progress_hdr}"
+      f"🤖 <b>CryptoBot</b>\n\n"
       f"К оплате: <b>{_format_price(total_price)} USDT</b> <i>({_format_amount_with_promo(ctx)})</i>\n\n"
       f"После оплаты нажмите кнопку проверки:"
   )
@@ -4962,7 +4484,6 @@ async def process_cryptobot_check(callback: CallbackQuery, state: FSMContext):
     return
 
   user = callback.from_user
-  _cancel_unpaid_followup(user.id)
   task = ABANDONED_CHECKOUTS.pop(user.id, None)
   if task:
     task.cancel()
@@ -5011,81 +4532,6 @@ async def process_cryptobot_check(callback: CallbackQuery, state: FSMContext):
   await state.clear()
 
 
-@router.callback_query(F.data == "crypto_expert")
-async def process_crypto_expert(callback: CallbackQuery, state: FSMContext):
-  await state.update_data(payment_method="crypto")
-  keyboard = InlineKeyboardMarkup(
-      inline_keyboard=[
-          [InlineKeyboardButton(text="💎 USDT (TRC-20)", callback_data="pay_crypto_trc20", style="primary")],
-          [InlineKeyboardButton(text="💵 USDT (BEP-20)", callback_data="pay_crypto_bep20", style="danger")],
-          [InlineKeyboardButton(text="🪙 USDT (TON)", callback_data="pay_crypto_ton", style="primary")],
-          [InlineKeyboardButton(text="🪙 Bitcoin (BTC)", callback_data="pay_crypto_btc", style="danger")],
-          [InlineKeyboardButton(text="⬅️ Назад", callback_data="go_to_payment", style="danger")],
-      ]
-  )
-  text = "🪙 <b>Реквизиты (Крипта)</b>\n\nВыберите криптовалютную сеть для перевода:"
-  await render_step(callback, state, "payment.jpg", text, keyboard)
-
-
-@router.callback_query(F.data.startswith("pay_crypto_"))
-async def process_pay_crypto(callback: CallbackQuery, state: FSMContext):
-  await state.update_data(payment_method="crypto")
-  net_key = callback.data.split("_")[2]
-  net_info = CRYPTO_NETWORKS.get(net_key)
-  if not net_info:
-    await callback.answer("Сеть не найдена", show_alert=True)
-    return
-
-  ctx = await _get_payment_context(callback.from_user.id, state)
-  total_price = ctx["total_price"]
-  await track_client_step(
-      callback.bot,
-      callback.from_user,
-      "payment_method_selected",
-      service_name=ctx["service_name"],
-      price=total_price,
-      target=ctx["target_username"],
-      has_unpaid_active=True,
-  )
-  wallet = get_next_crypto_wallet(net_key)
-
-  if not wallet:
-    text = (
-        "❌ <b>Реквизиты временно недоступны</b>\n\n"
-        "Сейчас реквизиты временно недоступны, мы решаем эту проблему. "
-        "Оплатите другим способом (CryptoBot или карта/валюта) 👇"
-    )
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="🤖 Оплата через CryptoBot", callback_data="pay_cryptobot", style="primary")],
-            [InlineKeyboardButton(text="⬅️ Назад", callback_data="crypto_expert", style="danger")],
-        ]
-    )
-    await render_step(callback, state, "payment.jpg", text, keyboard)
-    return
-
-  amount_display = (
-      f"{_format_price(total_price)}$"
-      if net_key == "btc"
-      else f"{_format_price(total_price)} USDT"
-  )
-  text = (
-      f"💳 <b>Оплата {net_info['name']}</b>\n\n"
-      f"• К оплате: <b>{amount_display}</b> <i>({_format_amount_with_promo(ctx)})</i>\n"
-      f"• Монета: <b>{wallet['asset']}</b>\n"
-      f"• Сеть: <b>{wallet['network']}</b>\n"
-      f"• Реквизиты:\n<code>{wallet['address']}</code>\n\n"
-      "💡 <i>После перевода прикрепите скриншот оплаты перевода.</i>"
-  )
-  keyboard = InlineKeyboardMarkup(
-      inline_keyboard=[
-          [InlineKeyboardButton(text="✅ Прикрепить чек", callback_data="ask_for_receipt", style="primary")],
-          [InlineKeyboardButton(text="⬅️ Назад", callback_data="crypto_expert", style="danger")],
-      ]
-  )
-  await render_step(callback, state, "payment.jpg", text, keyboard)
-
-
 @router.callback_query(F.data == "ask_for_receipt")
 async def ask_for_receipt(callback: CallbackQuery, state: FSMContext):
   await state.set_state(OrderForm.receipt)
@@ -5102,17 +4548,14 @@ async def ask_for_receipt(callback: CallbackQuery, state: FSMContext):
   keyboard = InlineKeyboardMarkup(
       inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="go_to_payment", style="danger")]]
   )
-  if ctx["payment_method"] == "crypto":
-    text = "🧾 Отправьте фото скриншот оплаты перевода следующим сообщением:"
-  else:
-    text = "🧾 Отправьте фото чека или документ квитанции об оплате следующим сообщением:"
+  progress_hdr = format_step_progress(5, 5, "Подтверждение оплаты")
+  text = f"{progress_hdr}🧾 Отправьте фото чека или документ квитанции об оплате следующим сообщением:"
   await render_step(callback, state, "payment.jpg", text, keyboard)
 
 
 @router.message(OrderForm.receipt, F.photo)
 async def process_receipt_photo(message: Message, state: FSMContext):
   user = message.from_user
-  _cancel_unpaid_followup(user.id)
   task = ABANDONED_CHECKOUTS.pop(user.id, None)
   if task:
     task.cancel()
@@ -5165,12 +4608,7 @@ async def process_receipt_photo(message: Message, state: FSMContext):
 @router.message(OrderForm.receipt, F.document)
 async def process_receipt_document(message: Message, state: FSMContext):
   ctx = await _get_payment_context(message.from_user.id, state)
-  if ctx["payment_method"] == "crypto":
-    await message.reply("⚠️ Для оплаты криптой отправьте, пожалуйста, фото скриншот оплаты перевода.")
-    return
-
   user = message.from_user
-  _cancel_unpaid_followup(user.id)
   task = ABANDONED_CHECKOUTS.pop(user.id, None)
   if task:
     task.cancel()
@@ -5236,12 +4674,8 @@ async def fallback_special_link(message: Message):
 
 
 @router.message(OrderForm.receipt)
-async def fallback_order_receipt(message: Message, state: FSMContext):
-  ctx = await _get_payment_context(message.from_user.id, state)
-  if ctx["payment_method"] == "crypto":
-    await message.reply("⚠️ Пожалуйста, отправьте фото скриншот оплаты перевода.")
-  else:
-    await message.reply("⚠️ Пожалуйста, отправьте фото чека или документ квитанции об оплате.")
+async def fallback_order_receipt(message: Message):
+  await message.reply("⚠️ Пожалуйста, отправьте фото чека или документ квитанции об оплате.")
 
 
 @router.message(SupportForm.reason)
@@ -5279,7 +4713,7 @@ async def main():
         BotCommand(command="restart", description="🔄 Перезапуск / Сброс бота"),
         BotCommand(command="order", description="Заказать услугу"),
         BotCommand(command="my_orders", description="Мои заказы"),
-        BotCommand(command="reputation", description="Репутация"),
+        BotCommand(command="reputation", description="🛡 Гарантия"),
     ])
   except Exception as e:
     logger.warning(f"Не удалось установить команды: {e}")
