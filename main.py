@@ -117,7 +117,6 @@ def format_step_progress(step: int, total: int, title: str) -> str:
   return (
       f"❖ <b>ЭТАП {step:02d} / {total:02d} · {title.upper()}</b>\n"
       f"<code>{bar}</code> <b>{pct}%</b>\n"
-      f"━━━━━━━━━━━━━━━━━━\n\n"
   )
 
 
