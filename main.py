@@ -4561,7 +4561,7 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
 
   progress_hdr = format_step_progress(5, 5, "Перевод по реквизитам")
   note_line = (
-      "Перевод необходимо совершить в <b>российских рублях (RUB)</b> — этот вариант действует и для оплаты из Беларуси."
+      "Перевод необходимо совершить в <b>российских рублях</b> — этот вариант действует и для оплаты из Беларуси."
       if curr_code == "RUB"
       else f"Перевод необходимо совершить в валюте <b>{config['name']}</b>."
   )
