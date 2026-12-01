@@ -3995,9 +3995,9 @@ async def show_my_orders(callback: CallbackQuery, state: FSMContext):
   user_id = callback.from_user.id
   orders = await get_user_orders_from_db(user_id)
   if not orders:
-    text = "📦 <b>Мои заказы</b>\n\nУ вас пока нет активных или завершенных заказов."
+    text = "📋 <b>Мои заказы</b>\n\nУ вас пока нет активных или завершенных заказов."
   else:
-    text = "📦 <b>История ваших заказов:</b>\n\n"
+    text = "📋 <b>История ваших заказов:</b>\n\n"
     for ord_data in orders:
       text += (
           f"<b>Заказ #{ord_data['id']}</b>\n"
