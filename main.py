@@ -24,7 +24,7 @@ from aiogram.types import (
     Message,
     PreCheckoutQuery,
 )
-from aiohttp import ClientSession, web
+from aiohttp import ClientSession, ClientTimeout, web
 from dotenv import load_dotenv
 
 try:
@@ -62,12 +62,15 @@ _HTTP_SESSION: ClientSession | None = None
 _EXCHANGE_RATE_CACHE: dict[str, tuple[float, float]] = {}
 _EXCHANGE_RATE_TTL = 300.0
 _BANNER_FILES_CACHE: dict[str, str] | None = None
+BANNED_USERS_CACHE: set[int] = set()
+_DB_WRITE_LOCK = asyncio.Lock()
 
 
 async def _get_http_session() -> ClientSession:
   global _HTTP_SESSION
   if _HTTP_SESSION is None or _HTTP_SESSION.closed:
-    _HTTP_SESSION = ClientSession()
+    timeout = ClientTimeout(total=4.0, connect=1.5, sock_read=2.5)
+    _HTTP_SESSION = ClientSession(timeout=timeout)
   return _HTTP_SESSION
 
 
@@ -182,7 +185,9 @@ router = Router()
 
 # === ИНИЦИАЛИЗАЦИЯ БД (PostgreSQL с fallback на SQLite) ===
 def _init_sqlite_db():
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -290,7 +295,7 @@ async def init_db():
   await _run_db_sync(_init_sqlite_db)
   if DATABASE_URL and asyncpg:
     try:
-      PG_POOL = await asyncpg.create_pool(dsn=DATABASE_URL, min_size=1, max_size=5)
+      PG_POOL = await asyncpg.create_pool(dsn=DATABASE_URL, min_size=2, max_size=15, command_timeout=10.0)
       async with PG_POOL.acquire() as conn:
         await conn.execute(
             """
@@ -415,9 +420,13 @@ def _load_sqlite_state_sync():
   local_bills = {}
   local_granted = {}
   local_promo_reqs = {}
+  local_banned = set()
 
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     cursor = conn.cursor()
+    for (b_uid,) in cursor.execute("SELECT user_id FROM banned_users").fetchall():
+      local_banned.add(int(b_uid))
+
     for uid, uname, last_seen, last_broadcast in cursor.execute(
         "SELECT user_id, username, last_seen, last_broadcast FROM users"
     ).fetchall():
@@ -510,6 +519,7 @@ def _load_sqlite_state_sync():
       reminders_data,
       local_granted,
       local_promo_reqs,
+      local_banned,
   )
 
 
@@ -519,9 +529,14 @@ async def load_persistent_state(bot: Bot | None = None):
   LAST_BROADCAST.clear()
   PENDING_PROMO_REQUESTS.clear()
   GRANTED_PROMO_DISCOUNTS.clear()
+  BANNED_USERS_CACHE.clear()
 
   if PG_POOL:
     async with PG_POOL.acquire() as conn:
+      b_rows = await conn.fetch("SELECT user_id FROM banned_users")
+      for r in b_rows:
+        BANNED_USERS_CACHE.add(int(r["user_id"]))
+
       u_rows = await conn.fetch("SELECT user_id, username, last_seen, last_broadcast FROM users")
       for r in u_rows:
         uid = int(r["user_id"])
@@ -607,7 +622,9 @@ async def load_persistent_state(bot: Bot | None = None):
         reminders_data,
         local_granted,
         local_promo_reqs,
+        local_banned,
     ) = await _run_db_sync(_load_sqlite_state_sync)
+    BANNED_USERS_CACHE.update(local_banned)
     USER_MAPPING.update(local_mapping)
     KNOWN_USERS.update(local_known)
     LAST_BROADCAST.update(local_last_bcast)
@@ -629,7 +646,7 @@ async def load_persistent_state(bot: Bot | None = None):
   if bot:
     now = datetime.datetime.now()
     for uid, remind_at_str in reminders_data:
-      if await is_user_banned(uid, USER_MAPPING.get(uid)):
+      if _is_banned_fast(uid, USER_MAPPING.get(uid)):
         await delete_abandoned_reminder_db(uid)
         continue
       try:
@@ -646,7 +663,7 @@ async def load_persistent_state(bot: Bot | None = None):
 
 
 def _save_user_sqlite_sync(user_id: int, clean_username: str | None, now_iso: str):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute(
         """
           INSERT INTO users (user_id, username, last_seen, last_broadcast)
@@ -683,11 +700,12 @@ async def save_user_to_db(user):
           now_iso,
       )
   else:
-    await _run_db_sync(_save_user_sqlite_sync, user.id, clean_username, now_iso)
+    async with _DB_WRITE_LOCK:
+      await _run_db_sync(_save_user_sqlite_sync, user.id, clean_username, now_iso)
 
 
 def _save_last_broadcast_sqlite_sync(user_id: int, iso_str: str):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute(
         """
           INSERT INTO users (user_id, username, last_seen, last_broadcast)
@@ -716,11 +734,12 @@ async def save_last_broadcast_db(user_id: int, dt: datetime.datetime):
           iso_str,
       )
   else:
-    await _run_db_sync(_save_last_broadcast_sqlite_sync, user_id, iso_str)
+    async with _DB_WRITE_LOCK:
+      await _run_db_sync(_save_last_broadcast_sqlite_sync, user_id, iso_str)
 
 
 def _save_abandoned_reminder_sqlite_sync(user_id: int, iso_str: str):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute(
         """
           INSERT INTO abandoned_reminders (user_id, remind_at)
@@ -733,7 +752,7 @@ def _save_abandoned_reminder_sqlite_sync(user_id: int, iso_str: str):
 
 
 async def save_abandoned_reminder_db(user_id: int, remind_at: datetime.datetime):
-  if await is_user_banned(user_id, USER_MAPPING.get(user_id)):
+  if _is_banned_fast(user_id, USER_MAPPING.get(user_id)):
     return
   iso_str = remind_at.isoformat()
   if PG_POOL:
@@ -748,11 +767,12 @@ async def save_abandoned_reminder_db(user_id: int, remind_at: datetime.datetime)
           iso_str,
       )
   else:
-    await _run_db_sync(_save_abandoned_reminder_sqlite_sync, user_id, iso_str)
+    async with _DB_WRITE_LOCK:
+      await _run_db_sync(_save_abandoned_reminder_sqlite_sync, user_id, iso_str)
 
 
 def _delete_abandoned_reminder_sqlite_sync(user_id: int):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute("DELETE FROM abandoned_reminders WHERE user_id = ?", (user_id,))
     conn.commit()
 
@@ -762,13 +782,14 @@ async def delete_abandoned_reminder_db(user_id: int):
     async with PG_POOL.acquire() as conn:
       await conn.execute("DELETE FROM abandoned_reminders WHERE user_id = $1", user_id)
   else:
-    await _run_db_sync(_delete_abandoned_reminder_sqlite_sync, user_id)
+    async with _DB_WRITE_LOCK:
+      await _run_db_sync(_delete_abandoned_reminder_sqlite_sync, user_id)
 
 
 def _add_order_sqlite_sync(
     user_id: int, service_name: str, total_price: float, status: str, date_str: str, target_info: str
 ):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -801,14 +822,15 @@ async def add_order_to_db(
           target_info,
       )
       return row["id"] if row else None
-  return await _run_db_sync(
-      _add_order_sqlite_sync, user_id, service_name, total_price, status, date_str, target_info
-  )
+  async with _DB_WRITE_LOCK:
+    return await _run_db_sync(
+        _add_order_sqlite_sync, user_id, service_name, total_price, status, date_str, target_info
+    )
 
 
 def _set_user_orders_status_sqlite_sync(user_id: int, new_status: str) -> tuple[int, list[str]]:
   service_names: list[str] = []
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     cursor = conn.cursor()
     rows = cursor.execute("SELECT service_name FROM orders WHERE user_id = ?", (user_id,)).fetchall()
     for r in rows:
@@ -840,7 +862,8 @@ async def set_user_orders_status_db(user_id: int, new_status: str) -> tuple[int,
       except Exception:
         cnt = len(rows)
       return cnt, service_names
-  return await _run_db_sync(_set_user_orders_status_sqlite_sync, user_id, new_status)
+  async with _DB_WRITE_LOCK:
+    return await _run_db_sync(_set_user_orders_status_sqlite_sync, user_id, new_status)
 
 
 async def set_user_orders_in_work_db(user_id: int) -> tuple[int, list[str]]:
@@ -852,7 +875,7 @@ async def set_user_orders_completed_db(user_id: int) -> tuple[int, list[str]]:
 
 
 def _get_user_orders_sqlite_sync(user_id: int):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -900,7 +923,7 @@ async def get_user_orders_from_db(user_id: int):
 
 
 def _get_all_orders_sqlite_sync():
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     cursor = conn.cursor()
     rows = cursor.execute(
         """
@@ -947,7 +970,7 @@ async def get_all_orders_from_db():
 
 
 def _get_users_and_bans_counts_sqlite_sync() -> tuple[int, int]:
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     cursor = conn.cursor()
     users_row = cursor.execute("SELECT COUNT(*) FROM users").fetchone()
     bans_row = cursor.execute("SELECT COUNT(*) FROM banned_users").fetchone()
@@ -963,8 +986,19 @@ async def get_users_and_bans_counts() -> tuple[int, int]:
   return await _run_db_sync(_get_users_and_bans_counts_sqlite_sync)
 
 
+def _is_banned_fast(user_id: int, username: str | None = None) -> bool:
+  uid = int(user_id)
+  if uid in BANNED_USERS_CACHE:
+    return True
+  if username:
+    mapped_id = USER_MAPPING.get(username.lower().lstrip("@"))
+    if mapped_id and int(mapped_id) in BANNED_USERS_CACHE:
+      return True
+  return False
+
+
 def _is_user_banned_sqlite_sync(target_ids: list[int]) -> bool:
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     cursor = conn.cursor()
     for tid in target_ids:
       cursor.execute("SELECT 1 FROM banned_users WHERE user_id = ?", (tid,))
@@ -974,6 +1008,8 @@ def _is_user_banned_sqlite_sync(target_ids: list[int]) -> bool:
 
 
 async def is_user_banned(user_id: int, username: str | None = None) -> bool:
+  if _is_banned_fast(user_id, username):
+    return True
   target_ids = {int(user_id)}
   if username:
     mapped_id = USER_MAPPING.get(username.lower().lstrip("@"))
@@ -985,39 +1021,48 @@ async def is_user_banned(user_id: int, username: str | None = None) -> bool:
       for tid in target_ids:
         row = await conn.fetchrow("SELECT 1 FROM banned_users WHERE user_id = $1", tid)
         if row is not None:
+          BANNED_USERS_CACHE.add(int(tid))
           return True
       return False
-  return await _run_db_sync(_is_user_banned_sqlite_sync, list(target_ids))
+  res = await _run_db_sync(_is_user_banned_sqlite_sync, list(target_ids))
+  if res:
+    for tid in target_ids:
+      BANNED_USERS_CACHE.add(int(tid))
+  return res
 
 
 def _ban_user_sqlite_sync(user_id: int):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute("INSERT OR IGNORE INTO banned_users (user_id) VALUES (?)", (user_id,))
     conn.commit()
 
 
 async def ban_user_in_db(user_id: int):
   user_id = int(user_id)
+  BANNED_USERS_CACHE.add(user_id)
   if PG_POOL:
     async with PG_POOL.acquire() as conn:
       await conn.execute("INSERT INTO banned_users (user_id) VALUES ($1) ON CONFLICT DO NOTHING", user_id)
   else:
-    await _run_db_sync(_ban_user_sqlite_sync, user_id)
+    async with _DB_WRITE_LOCK:
+      await _run_db_sync(_ban_user_sqlite_sync, user_id)
 
 
 def _unban_user_sqlite_sync(user_id: int):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute("DELETE FROM banned_users WHERE user_id = ?", (user_id,))
     conn.commit()
 
 
 async def unban_user_in_db(user_id: int):
   user_id = int(user_id)
+  BANNED_USERS_CACHE.discard(user_id)
   if PG_POOL:
     async with PG_POOL.acquire() as conn:
       await conn.execute("DELETE FROM banned_users WHERE user_id = $1", user_id)
   else:
-    await _run_db_sync(_unban_user_sqlite_sync, user_id)
+    async with _DB_WRITE_LOCK:
+      await _run_db_sync(_unban_user_sqlite_sync, user_id)
 
 
 async def _purge_user_active_processes(bot: Bot, user_id: int):
@@ -1056,7 +1101,7 @@ async def _purge_user_active_processes(bot: Bot, user_id: int):
 
 
 def _save_pending_bill_sqlite_sync(user_id: int, service_name: str, total_price: float, target_username: str):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute(
         """
           INSERT INTO pending_bills (user_id, service_name, total_price, target_username)
@@ -1089,17 +1134,18 @@ async def save_pending_bill_db(user_id: int, bill: dict):
           bill["target_username"],
       )
   else:
-    await _run_db_sync(
-        _save_pending_bill_sqlite_sync,
-        user_id,
-        bill["service_name"],
-        bill["total_price"],
-        bill["target_username"],
-    )
+    async with _DB_WRITE_LOCK:
+      await _run_db_sync(
+          _save_pending_bill_sqlite_sync,
+          user_id,
+          bill["service_name"],
+          bill["total_price"],
+          bill["target_username"],
+      )
 
 
 def _delete_pending_bill_sqlite_sync(user_id: int):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute("DELETE FROM pending_bills WHERE user_id = ?", (user_id,))
     conn.commit()
 
@@ -1109,12 +1155,13 @@ async def delete_pending_bill_db(user_id: int):
     async with PG_POOL.acquire() as conn:
       await conn.execute("DELETE FROM pending_bills WHERE user_id = $1", user_id)
   else:
-    await _run_db_sync(_delete_pending_bill_sqlite_sync, user_id)
+    async with _DB_WRITE_LOCK:
+      await _run_db_sync(_delete_pending_bill_sqlite_sync, user_id)
 
 
 # === ЛОГИКА ПРОМОКОДОВ (ПЕРВЫЙ ЗАКАЗ, ОДИН РАЗ, РУЧНОЕ ОДОБРЕНИЕ, СОХРАНЕНИЕ ДО ОПЛАТЫ) ===
 def _user_has_any_order_sqlite_sync(user_id: int) -> bool:
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     row = conn.execute("SELECT COUNT(*) FROM orders WHERE user_id = ?", (int(user_id),)).fetchone()
     return int(row[0] if row else 0) > 0
 
@@ -1128,7 +1175,7 @@ async def _user_has_any_order_db(user_id: int) -> bool:
 
 
 def _save_granted_promo_sqlite_sync(uid: int, promo_code: str, discount_pct: int, now_str: str):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute(
         """
           INSERT OR REPLACE INTO promo_granted (user_id, promo_code, discount_pct, granted_at)
@@ -1165,11 +1212,12 @@ async def _save_granted_promo_db(user_id: int, promo_code: str, discount_pct: in
           now_str,
       )
   else:
-    await _run_db_sync(_save_granted_promo_sqlite_sync, uid, promo_code, int(discount_pct), now_str)
+    async with _DB_WRITE_LOCK:
+      await _run_db_sync(_save_granted_promo_sqlite_sync, uid, promo_code, int(discount_pct), now_str)
 
 
 def _delete_granted_promo_sqlite_sync(uid: int):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute("DELETE FROM promo_granted WHERE user_id = ?", (uid,))
     conn.commit()
 
@@ -1181,11 +1229,12 @@ async def _delete_granted_promo_db(user_id: int):
     async with PG_POOL.acquire() as conn:
       await conn.execute("DELETE FROM promo_granted WHERE user_id = $1", uid)
   else:
-    await _run_db_sync(_delete_granted_promo_sqlite_sync, uid)
+    async with _DB_WRITE_LOCK:
+      await _run_db_sync(_delete_granted_promo_sqlite_sync, uid)
 
 
 def _get_granted_promo_sqlite_sync(uid: int) -> dict | None:
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     row = conn.execute(
         "SELECT user_id, promo_code, discount_pct, granted_at FROM promo_granted WHERE user_id = ?",
         (uid,),
@@ -1200,8 +1249,12 @@ def _get_granted_promo_sqlite_sync(uid: int) -> dict | None:
     return None
 
 
-async def _get_active_granted_promo(user_id: int) -> dict | None:
+async def _get_active_granted_promo(user_id: int, check_db: bool = False) -> dict | None:
   uid = int(user_id)
+  cached = GRANTED_PROMO_DISCOUNTS.get(uid)
+  if not check_db:
+    return cached
+
   if await _user_has_any_order_db(uid):
     if uid in GRANTED_PROMO_DISCOUNTS:
       await _delete_granted_promo_db(uid)
@@ -1211,7 +1264,6 @@ async def _get_active_granted_promo(user_id: int) -> dict | None:
       await _delete_granted_promo_db(uid)
     return None
 
-  cached = GRANTED_PROMO_DISCOUNTS.get(uid)
   if cached:
     return cached
 
@@ -1239,7 +1291,7 @@ async def _get_active_granted_promo(user_id: int) -> dict | None:
 
 
 def _get_promo_redemption_sqlite_sync(user_id: int) -> dict | None:
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     row = conn.execute(
         "SELECT user_id, promo_code, discount_pct, redeemed_at FROM promo_redemptions WHERE user_id = ?",
         (int(user_id),),
@@ -1273,7 +1325,7 @@ async def _get_promo_redemption_db(user_id: int) -> dict | None:
 
 
 def _record_promo_redemption_sqlite_sync(user_id: int, promo_code: str, discount_pct: int, now_str: str):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute(
         """
           INSERT OR IGNORE INTO promo_redemptions (user_id, promo_code, discount_pct, redeemed_at)
@@ -1300,7 +1352,8 @@ async def _record_promo_redemption_db(user_id: int, promo_code: str, discount_pc
           now_str,
       )
   else:
-    await _run_db_sync(_record_promo_redemption_sqlite_sync, user_id, promo_code, discount_pct, now_str)
+    async with _DB_WRITE_LOCK:
+      await _run_db_sync(_record_promo_redemption_sqlite_sync, user_id, promo_code, discount_pct, now_str)
 
 
 async def _consume_promo_discount_after_payment(user_id: int):
@@ -1319,7 +1372,7 @@ async def _consume_promo_discount_after_payment(user_id: int):
 
 
 def _save_promo_request_sqlite_sync(req: dict):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute(
         """
           INSERT OR REPLACE INTO promo_requests (
@@ -1364,7 +1417,8 @@ async def _save_promo_request_db(req: dict):
           req["created_at"],
       )
   else:
-    await _run_db_sync(_save_promo_request_sqlite_sync, req)
+    async with _DB_WRITE_LOCK:
+      await _run_db_sync(_save_promo_request_sqlite_sync, req)
 
 
 def _calculate_discounted_price(base_price: float | int, discount_pct: int) -> float:
@@ -1378,7 +1432,7 @@ def _calculate_discounted_price(base_price: float | int, discount_pct: int) -> f
 
 
 def _add_card_sqlite_sync(details: str, bank: str, country: str):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute(
         "INSERT INTO card_details (details, bank, country, frozen_until) VALUES (?, ?, ?, NULL)",
         (details, bank, country),
@@ -1396,11 +1450,12 @@ async def add_card_db(details: str, bank: str, country: str):
           country,
       )
   else:
-    await _run_db_sync(_add_card_sqlite_sync, details, bank, country)
+    async with _DB_WRITE_LOCK:
+      await _run_db_sync(_add_card_sqlite_sync, details, bank, country)
 
 
 def _sync_card_details_sqlite_sync(cards_snapshot: list[dict]):
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute("DELETE FROM card_details")
     for c in cards_snapshot:
       conn.execute(
@@ -1430,7 +1485,8 @@ async def sync_card_details_db():
           )
   else:
     snapshot = list(CARD_DETAILS)
-    await _run_db_sync(_sync_card_details_sqlite_sync, snapshot)
+    async with _DB_WRITE_LOCK:
+      await _run_db_sync(_sync_card_details_sqlite_sync, snapshot)
 
 
 # === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
@@ -1554,7 +1610,7 @@ def _check_manager_forbidden_requisites(text: str) -> str | None:
 # === ОТСЛЕЖИВАНИЕ ШАГОВ КЛИЕНТА ===
 async def _has_unpaid_order_or_bill(user_id: int) -> bool:
   """Проверяет наличие незавершённого заказа / счёта / выбранного пункта каталога без оплаты (для дожима)."""
-  if await is_user_banned(user_id, USER_MAPPING.get(user_id)):
+  if _is_banned_fast(user_id, USER_MAPPING.get(user_id)):
     return False
   if user_id in PENDING_BILLS:
     return True
@@ -1580,7 +1636,7 @@ async def track_client_step(
 ):
   if not user:
     return
-  if await is_user_banned(user.id, user.username):
+  if _is_banned_fast(user.id, user.username):
     return
   uid = user.id
   if user.username:
@@ -1597,7 +1653,7 @@ async def track_client_step(
   if rank >= STEP_RANK["summary"]:
     unpaid_flag = True
 
-  granted = await _get_active_granted_promo(uid)
+  granted = GRANTED_PROMO_DISCOUNTS.get(uid)
 
   CLIENT_JOURNEY[uid] = {
       "user_id": uid,
@@ -1626,7 +1682,7 @@ async def track_client_step(
 
 
 def _get_journey_order_stats_sqlite_sync(user_id: int) -> tuple[int, str | None]:
-  with sqlite3.connect("bot_database.db") as conn:
+  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     row = conn.execute("SELECT COUNT(*) FROM orders WHERE user_id = ?", (user_id,)).fetchone()
     orders_count = int(row[0]) if row else 0
     last_row = conn.execute(
@@ -1796,7 +1852,7 @@ def _staff_paid_order_keyboard(client_id: int) -> InlineKeyboardMarkup:
 
 
 async def _activate_send_thread(bot: Bot, client_id: int, kind: str = "send"):
-  if await is_user_banned(client_id, USER_MAPPING.get(client_id)):
+  if _is_banned_fast(client_id, USER_MAPPING.get(client_id)):
     return
   old = ACTIVE_SEND_THREADS.pop(client_id, None)
   if old and old.get("task"):
@@ -1813,7 +1869,7 @@ async def _close_send_thread(bot: Bot, client_id: int, notify_client: bool = Fal
   thread = ACTIVE_SEND_THREADS.pop(client_id, None)
   if thread and thread.get("task"):
     thread["task"].cancel()
-  if notify_client and not await is_user_banned(client_id, USER_MAPPING.get(client_id)):
+  if notify_client and not _is_banned_fast(client_id, USER_MAPPING.get(client_id)):
     try:
       await bot.send_message(
           chat_id=client_id,
@@ -1836,7 +1892,7 @@ async def _deliver_to_client_safely(bot: Bot, target_user_id: int, text: str, re
         parse_mode="HTML",
     )
   except Exception:
-    await asyncio.sleep(0.15)
+    await asyncio.sleep(0.08)
     return await bot.send_message(
         chat_id=target_user_id,
         text=text,
@@ -1865,7 +1921,7 @@ async def _issue_bill_to_client(
       if forbidden_msg:
         return False, f"❌ Отправка запрещена: {forbidden_msg}."
 
-  granted = await _get_active_granted_promo(target_user_id)
+  granted = await _get_active_granted_promo(target_user_id, check_db=True)
   base_amount = float(amount)
   if granted:
     discount_pct = int(granted["discount_pct"])
@@ -1886,7 +1942,7 @@ async def _issue_bill_to_client(
       "target_username": prev_target,
   }
   PENDING_BILLS[target_user_id] = bill_obj
-  await save_pending_bill_db(target_user_id, bill_obj)
+  asyncio.create_task(save_pending_bill_db(target_user_id, bill_obj))
   await _activate_send_thread(bot, target_user_id, kind="bill")
 
   journey = CLIENT_JOURNEY.get(target_user_id)
@@ -1974,7 +2030,7 @@ def _build_catalog_keyboard() -> InlineKeyboardMarkup:
 async def _get_payment_context(user_id: int, state: FSMContext) -> dict:
   data = await state.get_data()
   bill = PENDING_BILLS.get(user_id, {})
-  granted = await _get_active_granted_promo(user_id)
+  granted = GRANTED_PROMO_DISCOUNTS.get(user_id)
 
   raw_price = data.get("total_price")
   if raw_price is None:
@@ -2056,24 +2112,27 @@ async def ban_middleware(handler, event, data):
   if event.from_user:
     if is_admin_authorized(event.from_user.id) and event.text and event.text.strip().startswith("/unban"):
       return await handler(event, data)
-    if await is_user_banned(event.from_user.id, event.from_user.username):
+    if _is_banned_fast(event.from_user.id, event.from_user.username):
       return
   return await handler(event, data)
 
 
 @router.callback_query.middleware()
 async def ban_callback_middleware(handler, event, data):
-  if event.from_user and await is_user_banned(event.from_user.id, event.from_user.username):
+  if event.from_user and _is_banned_fast(event.from_user.id, event.from_user.username):
     return
   return await handler(event, data)
 
 
 async def track_user(user):
   if user:
-    if await is_user_banned(user.id, user.username):
+    if _is_banned_fast(user.id, user.username):
       return
-    _register_user_mapping(user.id, user.username)
-    await save_user_to_db(user)
+    now_dt = datetime.datetime.now()
+    KNOWN_USERS[user.id] = now_dt
+    clean_username = user.username.lstrip("@") if user.username else None
+    _register_user_mapping(user.id, clean_username)
+    asyncio.create_task(save_user_to_db(user))
 
 
 # === ВАЛЮТЫ ДЛЯ ОПЛАТЫ КАРТОЙ / БАНКОВСКИМ ПЕРЕВОДОМ ===
@@ -2137,7 +2196,7 @@ async def get_exchange_rate(target_currency: str) -> float:
   url = "https://open.er-api.com/v6/latest/USD"
   try:
     session = await _get_http_session()
-    async with session.get(url, timeout=2.5) as response:
+    async with session.get(url) as response:
       if response.status == 200:
         data = await response.json()
         rates = data.get("rates", {})
@@ -2229,7 +2288,11 @@ async def render_step(
       await msg.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
       await state.update_data(bot_msg_id=msg.message_id)
       return
-    except Exception:
+    except Exception as edit_err:
+      err_str = str(edit_err).lower()
+      if "message is not modified" in err_str:
+        await state.update_data(bot_msg_id=msg.message_id)
+        return
       try:
         await msg.delete()
       except Exception:
@@ -2275,8 +2338,9 @@ async def render_step(
               parse_mode="HTML",
           )
           edited_successfully = True
-      except Exception:
-        pass
+      except Exception as edit_err:
+        if "message is not modified" in str(edit_err).lower():
+          edited_successfully = True
 
     if not edited_successfully:
       try:
@@ -2296,7 +2360,7 @@ async def render_step(
 # === ГЛАВНОЕ МЕНЮ ===
 async def show_main_menu(event: Message | CallbackQuery, state: FSMContext):
   user_id = event.from_user.id
-  granted = await _get_active_granted_promo(user_id)
+  granted = GRANTED_PROMO_DISCOUNTS.get(user_id)
   await state.clear()
   if granted:
     await state.update_data(
@@ -2467,7 +2531,7 @@ async def cb_enter_promocode(callback: CallbackQuery, state: FSMContext):
     )
     return
 
-  granted = await _get_active_granted_promo(user_id)
+  granted = await _get_active_granted_promo(user_id, check_db=True)
   if granted:
     await render_step(
         callback,
@@ -2545,7 +2609,7 @@ async def process_promocode_input(message: Message, state: FSMContext):
     )
     return
 
-  existing_granted = await _get_active_granted_promo(user.id)
+  existing_granted = await _get_active_granted_promo(user.id, check_db=True)
   if existing_granted:
     await render_step(
         message,
@@ -2593,7 +2657,7 @@ async def process_promocode_input(message: Message, state: FSMContext):
       "created_at": datetime.datetime.now().strftime("%d.%m.%Y %H:%M"),
   }
   PENDING_PROMO_REQUESTS[req_id] = req_obj
-  await _save_promo_request_db(req_obj)
+  asyncio.create_task(_save_promo_request_db(req_obj))
 
   await track_client_step(
       message.bot,
@@ -2656,7 +2720,7 @@ async def cb_promo_approve(callback: CallbackQuery):
   client_id = int(req["user_id"])
   if await _user_has_any_order_db(client_id):
     req["status"] = "rejected"
-    await _save_promo_request_db(req)
+    asyncio.create_task(_save_promo_request_db(req))
     PENDING_PROMO_REQUESTS.pop(req_id, None)
     await callback.answer("У клиента уже есть заказ — промокод только на первый заказ.", show_alert=True)
     try:
@@ -2667,7 +2731,7 @@ async def cb_promo_approve(callback: CallbackQuery):
 
   if await _get_promo_redemption_db(client_id):
     req["status"] = "rejected"
-    await _save_promo_request_db(req)
+    asyncio.create_task(_save_promo_request_db(req))
     PENDING_PROMO_REQUESTS.pop(req_id, None)
     await callback.answer("Клиент уже использовал промокод ранее.", show_alert=True)
     try:
@@ -2677,7 +2741,7 @@ async def cb_promo_approve(callback: CallbackQuery):
     return
 
   req["status"] = "approved"
-  await _save_promo_request_db(req)
+  asyncio.create_task(_save_promo_request_db(req))
   PENDING_PROMO_REQUESTS.pop(req_id, None)
 
   discount_pct = int(req["discount_pct"])
@@ -2692,7 +2756,7 @@ async def cb_promo_approve(callback: CallbackQuery):
     PENDING_BILLS[client_id]["total_price"] = discounted_price
     PENDING_BILLS[client_id]["promo_code"] = promo_code
     PENDING_BILLS[client_id]["discount_pct"] = discount_pct
-    await save_pending_bill_db(client_id, PENDING_BILLS[client_id])
+    asyncio.create_task(save_pending_bill_db(client_id, PENDING_BILLS[client_id]))
 
   if DP_INSTANCE:
     try:
@@ -2720,7 +2784,7 @@ async def cb_promo_approve(callback: CallbackQuery):
     journey["promo_code"] = promo_code
     journey["discount_pct"] = discount_pct
 
-  if not await is_user_banned(client_id, USER_MAPPING.get(client_id)):
+  if not _is_banned_fast(client_id, USER_MAPPING.get(client_id)):
     try:
       await callback.bot.send_message(
           chat_id=client_id,
@@ -2761,10 +2825,10 @@ async def cb_promo_reject(callback: CallbackQuery):
 
   client_id = int(req["user_id"])
   req["status"] = "rejected"
-  await _save_promo_request_db(req)
+  asyncio.create_task(_save_promo_request_db(req))
   PENDING_PROMO_REQUESTS.pop(req_id, None)
 
-  if not await is_user_banned(client_id, USER_MAPPING.get(client_id)):
+  if not _is_banned_fast(client_id, USER_MAPPING.get(client_id)):
     try:
       await callback.bot.send_message(
           chat_id=client_id,
@@ -2815,7 +2879,7 @@ async def cmd_manager_bill(message: Message):
     await message.reply("❌ Неверный ID или @username пользователя.")
     return
 
-  if await is_user_banned(target_user_id, USER_MAPPING.get(target_user_id)):
+  if _is_banned_fast(target_user_id, USER_MAPPING.get(target_user_id)):
     await message.reply("❌ Пользователь заблокирован, отправка отменена.")
     return
 
@@ -2857,7 +2921,7 @@ async def cmd_manager_send(message: Message):
     await message.reply("❌ Неверный ID или @username пользователя.")
     return
 
-  if await is_user_banned(target_user_id, USER_MAPPING.get(target_user_id)):
+  if _is_banned_fast(target_user_id, USER_MAPPING.get(target_user_id)):
     await message.reply("❌ Пользователь заблокирован, отправка отменена.")
     return
 
@@ -2898,7 +2962,7 @@ async def cmd_roll_funnel(message: Message):
   lines = ["📈 <b>Активность и воронка клиентов (/roll):</b>\n"]
   shown = 0
   for uid in user_ids:
-    if await is_user_banned(uid, USER_MAPPING.get(uid)):
+    if _is_banned_fast(uid, USER_MAPPING.get(uid)):
       continue
     j = CLIENT_JOURNEY.get(uid) or {}
     u_orders = orders_by_user.get(uid) or []
@@ -2934,7 +2998,7 @@ async def cmd_aid_problem_clients(message: Message):
   lines = ["🚨 <b>Проблемные клиенты — особый заказ / оплата / поддержка (/aid):</b>\n"]
   found = 0
   for uid, j in list(CLIENT_JOURNEY.items()):
-    if await is_user_banned(uid, j.get("username")):
+    if _is_banned_fast(uid, j.get("username")):
       continue
     p_kind = j.get("problem_kind")
     srv_low = (j.get("service_name") or "").lower()
@@ -3013,7 +3077,7 @@ async def cb_client_reply_to_manager(callback: CallbackQuery, state: FSMContext)
 
 @router.message(ClientThreadReplyForm.waiting_reply, F.text | F.photo)
 async def process_client_thread_reply(message: Message, state: FSMContext):
-  if await is_user_banned(message.from_user.id, message.from_user.username):
+  if _is_banned_fast(message.from_user.id, message.from_user.username):
     await state.clear()
     return
   await track_user(message.from_user)
@@ -3101,7 +3165,7 @@ async def cb_staff_answer_ticket(callback: CallbackQuery, state: FSMContext):
   except ValueError:
     return
 
-  if await is_user_banned(client_id, USER_MAPPING.get(client_id)):
+  if _is_banned_fast(client_id, USER_MAPPING.get(client_id)):
     await callback.answer("Пользователь заблокирован.", show_alert=True)
     return
 
@@ -3129,7 +3193,7 @@ async def cb_staff_bill_ticket(callback: CallbackQuery, state: FSMContext):
   except ValueError:
     return
 
-  if await is_user_banned(client_id, USER_MAPPING.get(client_id)):
+  if _is_banned_fast(client_id, USER_MAPPING.get(client_id)):
     await callback.answer("Пользователь заблокирован.", show_alert=True)
     return
 
@@ -3159,7 +3223,7 @@ async def cb_staff_both_ticket(callback: CallbackQuery, state: FSMContext):
   except ValueError:
     return
 
-  if await is_user_banned(client_id, USER_MAPPING.get(client_id)):
+  if _is_banned_fast(client_id, USER_MAPPING.get(client_id)):
     await callback.answer("Пользователь заблокирован.", show_alert=True)
     return
 
@@ -3201,7 +3265,7 @@ async def process_staff_quick_reply(message: Message, state: FSMContext):
     return
 
   client_int_id = int(target_client_id)
-  if await is_user_banned(client_int_id, USER_MAPPING.get(client_int_id)):
+  if _is_banned_fast(client_int_id, USER_MAPPING.get(client_int_id)):
     await state.clear()
     await message.reply("❌ Пользователь заблокирован, отправка отменена.")
     return
@@ -3247,7 +3311,7 @@ async def process_staff_quick_bill(message: Message, state: FSMContext):
 
   service_name, amount = parsed
   client_int_id = int(target_client_id)
-  if await is_user_banned(client_int_id, USER_MAPPING.get(client_int_id)):
+  if _is_banned_fast(client_int_id, USER_MAPPING.get(client_int_id)):
     await state.clear()
     await message.reply("❌ Пользователь заблокирован, отправка отменена.")
     return
@@ -3296,7 +3360,7 @@ async def process_staff_reply_and_bill(message: Message, state: FSMContext):
   service_name, amount = parsed
   accompanying_text = "\n".join(lines[:-1]).strip() if len(lines) > 1 else None
   client_int_id = int(target_client_id)
-  if await is_user_banned(client_int_id, USER_MAPPING.get(client_int_id)):
+  if _is_banned_fast(client_int_id, USER_MAPPING.get(client_int_id)):
     await state.clear()
     await message.reply("❌ Пользователь заблокирован, отправка отменена.")
     return
@@ -3338,7 +3402,7 @@ async def cb_staff_close_ticket(callback: CallbackQuery, state: FSMContext):
   await state.clear()
   CLOSED_TICKETS.add((client_id, kind))
   PENDING_BILLS.pop(client_id, None)
-  await delete_pending_bill_db(client_id)
+  asyncio.create_task(delete_pending_bill_db(client_id))
   journey = CLIENT_JOURNEY.get(client_id)
   if journey is not None:
     journey["has_unpaid_active"] = False
@@ -3373,7 +3437,7 @@ async def cb_staff_set_order_in_work(callback: CallbackQuery):
     journey["has_unpaid_active"] = False
 
   services_label = ", ".join(f"<b>{s}</b>" for s in service_names) if service_names else "<b>ваш заказ</b>"
-  if not await is_user_banned(client_id, USER_MAPPING.get(client_id)):
+  if not _is_banned_fast(client_id, USER_MAPPING.get(client_id)):
     try:
       await callback.bot.send_message(
           chat_id=client_id,
@@ -3414,7 +3478,7 @@ async def cb_staff_set_order_completed(callback: CallbackQuery):
     journey["has_unpaid_active"] = False
 
   services_label = ", ".join(f"<b>{s}</b>" for s in service_names) if service_names else "<b>ваш заказ</b>"
-  if not await is_user_banned(client_id, USER_MAPPING.get(client_id)):
+  if not _is_banned_fast(client_id, USER_MAPPING.get(client_id)):
     try:
       await callback.bot.send_message(
           chat_id=client_id,
@@ -3466,7 +3530,7 @@ async def cmd_manager_work(message: Message):
     journey["has_unpaid_active"] = False
 
   services_label = ", ".join(f"<b>{s}</b>" for s in service_names) if service_names else "<b>ваш заказ</b>"
-  if not await is_user_banned(target_user_id, USER_MAPPING.get(target_user_id)):
+  if not _is_banned_fast(target_user_id, USER_MAPPING.get(target_user_id)):
     try:
       await message.bot.send_message(
           chat_id=target_user_id,
@@ -3532,7 +3596,7 @@ async def cmd_admin_answer(message: Message):
     await message.reply("❌ Неверный ID пользователя.")
     return
   target_user_id = int(target_user_id_str)
-  if await is_user_banned(target_user_id, USER_MAPPING.get(target_user_id)):
+  if _is_banned_fast(target_user_id, USER_MAPPING.get(target_user_id)):
     await message.reply("❌ Пользователь заблокирован, отправка отменена.")
     return
   try:
@@ -3565,7 +3629,7 @@ async def admin_reply_handler(message: Message, state: FSMContext):
 
   if match:
     target_user_id = int(match.group(1))
-    if await is_user_banned(target_user_id, USER_MAPPING.get(target_user_id)):
+    if _is_banned_fast(target_user_id, USER_MAPPING.get(target_user_id)):
       await message.reply("❌ Пользователь заблокирован, отправка отменена.")
       return
     try:
@@ -3624,7 +3688,7 @@ async def cmd_add_requisites(message: Message):
       "country": country,
       "frozen_until": None,
   })
-  await add_card_db(details, bank, country)
+  asyncio.create_task(add_card_db(details, bank, country))
   await message.reply(
       f"✅ Реквизиты добавлены!\n🌍 {country} | 🏦 {bank}\n<code>{details}</code>",
       parse_mode="HTML",
@@ -3655,7 +3719,7 @@ async def cmd_delete_requisites(message: Message):
       if not (c["details"] == details and c["bank"] == bank and c["country"].lower() == country.lower())
   ]
   if len(CARD_DETAILS) < initial_card_len:
-    await sync_card_details_db()
+    asyncio.create_task(sync_card_details_db())
     await message.reply("✅ Удалено.")
   else:
     await message.reply("❌ Не найдено.")
@@ -3685,7 +3749,7 @@ async def cmd_freeze_requisites(message: Message):
       found_card = True
       break
   if found_card:
-    await sync_card_details_db()
+    asyncio.create_task(sync_card_details_db())
     await message.reply("✅ Зафрижено на 24 часа.")
   else:
     await message.reply("❌ Не найдено.")
@@ -3712,7 +3776,7 @@ async def cmd_list_requisites(message: Message):
       active_cards.append(card)
 
   if cards_changed:
-    await sync_card_details_db()
+    asyncio.create_task(sync_card_details_db())
 
   users_in_db_count, bans_count = await get_users_and_bans_counts()
 
@@ -3761,7 +3825,7 @@ async def create_cryptobot_invoice(amount_usd: float, description: str):
   }
   try:
     session = await _get_http_session()
-    async with session.post(url, json=payload, headers=headers, timeout=4.0) as resp:
+    async with session.post(url, json=payload, headers=headers) as resp:
       if resp.status == 200:
         data = await resp.json()
         if data.get("ok"):
@@ -3780,7 +3844,7 @@ async def check_cryptobot_invoice_status(invoice_id: int) -> bool:
   params = {"invoice_ids": str(invoice_id)}
   try:
     session = await _get_http_session()
-    async with session.get(url, params=params, headers=headers, timeout=4.0) as resp:
+    async with session.get(url, params=params, headers=headers) as resp:
       if resp.status == 200:
         data = await resp.json()
         if data.get("ok"):
@@ -3799,11 +3863,11 @@ async def scheduled_broadcast(bot: Bot):
     now = datetime.datetime.now()
     banner_path = get_banner_path("special_offer.jpg")
     for user_id, last_time in list(KNOWN_USERS.items()):
-      if await is_user_banned(user_id, USER_MAPPING.get(user_id)):
+      if _is_banned_fast(user_id, USER_MAPPING.get(user_id)):
         continue
       ref_time = LAST_BROADCAST.get(user_id) or last_time
       if ref_time is None or (now - ref_time).total_seconds() >= 48 * 3600:
-        if await is_user_banned(user_id, USER_MAPPING.get(user_id)):
+        if _is_banned_fast(user_id, USER_MAPPING.get(user_id)):
           continue
         try:
           today = datetime.date.today()
@@ -3848,6 +3912,7 @@ async def scheduled_broadcast(bot: Bot):
             await bot.send_message(chat_id=user_id, text=text, reply_markup=keyboard, parse_mode="HTML")
 
           await save_last_broadcast_db(user_id, now)
+          await asyncio.sleep(0.05)
         except Exception as e:
           logger.error(f"Ошибка рассылки: {e}")
 
@@ -3856,7 +3921,7 @@ async def delayed_abandoned_cart_reminder(bot: Bot, user_id: int, delay_seconds:
   try:
     if delay_seconds > 0:
       await asyncio.sleep(delay_seconds)
-    if await is_user_banned(user_id, USER_MAPPING.get(user_id)):
+    if _is_banned_fast(user_id, USER_MAPPING.get(user_id)):
       ABANDONED_CHECKOUTS.pop(user_id, None)
       await delete_abandoned_reminder_db(user_id)
       return
@@ -3970,7 +4035,7 @@ async def back_home(callback: CallbackQuery, state: FSMContext):
   task = ABANDONED_CHECKOUTS.pop(user_id, None)
   if task:
     task.cancel()
-  await delete_abandoned_reminder_db(user_id)
+  asyncio.create_task(delete_abandoned_reminder_db(user_id))
   await show_main_menu(callback, state)
 
 
@@ -4064,7 +4129,7 @@ async def back_to_support_reason(callback: CallbackQuery, state: FSMContext):
 
 
 async def _send_support_ticket_to_staff(bot: Bot, user, reason_text: str, photo_id: str | None = None):
-  if await is_user_banned(user.id, user.username):
+  if _is_banned_fast(user.id, user.username):
     return
   await _activate_send_thread(bot, user.id, kind="support")
   user_badge = _format_user_badge(user.id, user.username)
@@ -4141,7 +4206,7 @@ async def process_start_order(callback: CallbackQuery, state: FSMContext):
   task = ABANDONED_CHECKOUTS.pop(user_id, None)
   if task:
     task.cancel()
-  await delete_abandoned_reminder_db(user_id)
+  asyncio.create_task(delete_abandoned_reminder_db(user_id))
   await track_client_step(callback.bot, callback.from_user, "catalog")
 
   await state.set_state(OrderForm.service)
@@ -4203,7 +4268,7 @@ async def back_to_payment_step(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(OrderForm.service, F.data == "srv_special_order")
 async def process_special_order_service(callback: CallbackQuery, state: FSMContext):
   service_name = "Особый заказ — Рассчитать стоимость"
-  granted = await _get_active_granted_promo(callback.from_user.id)
+  granted = GRANTED_PROMO_DISCOUNTS.get(callback.from_user.id)
   promo_code = granted["promo_code"] if granted else None
   discount_pct = int(granted["discount_pct"]) if granted else 0
   await state.update_data(
@@ -4231,7 +4296,7 @@ async def process_service(callback: CallbackQuery, state: FSMContext):
   base_price = int(parts[-1])
   service_name = " ".join(parts[1:-1]).replace("_", " ")
 
-  granted = await _get_active_granted_promo(callback.from_user.id)
+  granted = GRANTED_PROMO_DISCOUNTS.get(callback.from_user.id)
   if granted:
     promo_code = granted["promo_code"]
     discount_pct = int(granted["discount_pct"])
@@ -4365,7 +4430,7 @@ async def process_submit_special_order(callback: CallbackQuery, state: FSMContex
   keyboard = InlineKeyboardMarkup(
       inline_keyboard=[[InlineKeyboardButton(text="🏠 На главную", callback_data="back_home", style="primary")]]
   )
-  granted = await _get_active_granted_promo(user.id)
+  granted = GRANTED_PROMO_DISCOUNTS.get(user.id)
   await state.clear()
   if granted:
     await state.update_data(promo_code=granted["promo_code"], discount_pct=int(granted["discount_pct"]))
@@ -4392,7 +4457,7 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
     if task:
       task.cancel()
   remind_at = datetime.datetime.now() + datetime.timedelta(seconds=1200)
-  await save_abandoned_reminder_db(user_id, remind_at)
+  asyncio.create_task(save_abandoned_reminder_db(user_id, remind_at))
   ABANDONED_CHECKOUTS[user_id] = asyncio.create_task(
       delayed_abandoned_cart_reminder(callback.bot, user_id, delay_seconds=1200.0)
   )
@@ -4484,7 +4549,7 @@ async def process_stars_successful_payment(message: Message, state: FSMContext):
   task = ABANDONED_CHECKOUTS.pop(user.id, None)
   if task:
     task.cancel()
-  await delete_abandoned_reminder_db(user.id)
+  asyncio.create_task(delete_abandoned_reminder_db(user.id))
 
   ctx = await _get_payment_context(user.id, state)
   service_name = ctx["service_name"]
@@ -4496,7 +4561,7 @@ async def process_stars_successful_payment(message: Message, state: FSMContext):
   await add_order_to_db(user.id, service_name, total_price, status_label, target_info)
   await _consume_promo_discount_after_payment(user.id)
   PENDING_BILLS.pop(user.id, None)
-  await delete_pending_bill_db(user.id)
+  asyncio.create_task(delete_pending_bill_db(user.id))
   await _activate_send_thread(message.bot, user.id, kind="order")
 
   journey = CLIENT_JOURNEY.get(user.id)
@@ -4667,7 +4732,7 @@ async def process_cryptobot_check(callback: CallbackQuery, state: FSMContext):
   task = ABANDONED_CHECKOUTS.pop(user.id, None)
   if task:
     task.cancel()
-  await delete_abandoned_reminder_db(user.id)
+  asyncio.create_task(delete_abandoned_reminder_db(user.id))
 
   ctx = await _get_payment_context(user.id, state)
   service_name = ctx["service_name"]
@@ -4678,7 +4743,7 @@ async def process_cryptobot_check(callback: CallbackQuery, state: FSMContext):
   await add_order_to_db(user.id, service_name, total_price, "✅ Оплачено через CryptoBot", target_info)
   await _consume_promo_discount_after_payment(user.id)
   PENDING_BILLS.pop(user.id, None)
-  await delete_pending_bill_db(user.id)
+  asyncio.create_task(delete_pending_bill_db(user.id))
   await _activate_send_thread(callback.bot, user.id, kind="order")
 
   journey = CLIENT_JOURNEY.get(user.id)
@@ -4739,7 +4804,7 @@ async def process_receipt_photo(message: Message, state: FSMContext):
   task = ABANDONED_CHECKOUTS.pop(user.id, None)
   if task:
     task.cancel()
-  await delete_abandoned_reminder_db(user.id)
+  asyncio.create_task(delete_abandoned_reminder_db(user.id))
 
   ctx = await _get_payment_context(user.id, state)
   service_name = ctx["service_name"]
@@ -4750,7 +4815,7 @@ async def process_receipt_photo(message: Message, state: FSMContext):
   await add_order_to_db(user.id, service_name, total_price, "⏳ Ожидает проверки чека", target_info)
   await _consume_promo_discount_after_payment(user.id)
   PENDING_BILLS.pop(user.id, None)
-  await delete_pending_bill_db(user.id)
+  asyncio.create_task(delete_pending_bill_db(user.id))
   await _activate_send_thread(message.bot, user.id, kind="order")
 
   journey = CLIENT_JOURNEY.get(user.id)
@@ -4792,7 +4857,7 @@ async def process_receipt_document(message: Message, state: FSMContext):
   task = ABANDONED_CHECKOUTS.pop(user.id, None)
   if task:
     task.cancel()
-  await delete_abandoned_reminder_db(user.id)
+  asyncio.create_task(delete_abandoned_reminder_db(user.id))
 
   service_name = ctx["service_name"]
   total_price = ctx["total_price"]
@@ -4802,7 +4867,7 @@ async def process_receipt_document(message: Message, state: FSMContext):
   await add_order_to_db(user.id, service_name, total_price, "⏳ Ожидает проверки чека", target_info)
   await _consume_promo_discount_after_payment(user.id)
   PENDING_BILLS.pop(user.id, None)
-  await delete_pending_bill_db(user.id)
+  asyncio.create_task(delete_pending_bill_db(user.id))
   await _activate_send_thread(message.bot, user.id, kind="order")
 
   journey = CLIENT_JOURNEY.get(user.id)
@@ -4904,10 +4969,17 @@ async def main():
     while True:
       try:
         logger.info("Запуск поллинга кибер-бота...")
-        await dp.start_polling(bot)
+        await dp.start_polling(
+            bot,
+            allowed_updates=[
+                "message",
+                "callback_query",
+                "pre_checkout_query",
+            ],
+        )
       except Exception as e:
-        logger.error(f"Ошибка поллинга: {e}. Переподключение через 1 секунду...")
-        await asyncio.sleep(1)
+        logger.error(f"Ошибка поллинга: {e}. Переподключение через 0.5 секунды...")
+        await asyncio.sleep(0.5)
   finally:
     if _HTTP_SESSION and not _HTTP_SESSION.closed:
       await _HTTP_SESSION.close()
