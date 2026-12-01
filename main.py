@@ -4560,19 +4560,24 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
   local_amount = round(total_price * rate)
 
   progress_hdr = format_step_progress(5, 5, "Перевод по реквизитам")
-  note_line = (
-      "Перевод нужно совершить в <b>российских рублях</b> — этот вариант действует и для оплаты из Беларуси."
-      if curr_code == "RUB"
-      else f"Перевод необходимо совершить в валюте <b>{config['name']}</b>."
-  )
-  text = (
-      f"{progress_hdr}"
-      f"💵 <b>Сумма к оплате: {local_amount:,} {config['symbol']}</b>\n\n"
-      f"🏦 <b>Банк:</b> {card['bank']}\n"
-      f"💳 <b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
-      f"💡 {note_line}\n\n"
-      "<i>После перевода нажмите кнопку ниже для отправки квитанции.</i>"
-  )
+  if curr_code == "RUB":
+    text = (
+        f"{progress_hdr}"
+        f"💵 <b>Сумма к оплате: {local_amount:,} {config['symbol']}</b>\n\n"
+        f"🏦 <b>Банк:</b> {card['bank']}\n"
+        f"💳 <b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
+        "<i>После перевода нажмите кнопку ниже для отправки квитанции.</i>"
+    )
+  else:
+    note_line = f"Перевод необходимо совершить в валюте <b>{config['name']}</b>."
+    text = (
+        f"{progress_hdr}"
+        f"💵 <b>Сумма к оплате: {local_amount:,} {config['symbol']}</b>\n\n"
+        f"🏦 <b>Банк:</b> {card['bank']}\n"
+        f"💳 <b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
+        f"💡 {note_line}\n\n"
+        "<i>После перевода нажмите кнопку ниже для отправки квитанции.</i>"
+    )
   keyboard = InlineKeyboardMarkup(
       inline_keyboard=[
           [InlineKeyboardButton(text="✅ Прикрепить чек", callback_data="ask_for_receipt", style="primary")],
