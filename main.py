@@ -4584,7 +4584,7 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
           [InlineKeyboardButton(text="⬅️ Назад", callback_data="go_to_payment", style="danger")],
       ]
   )
-  await render_step(callback, state, "payment.jpg", text, keyboard)
+  await render_step(callback, state, "money.jpg", text, keyboard)
 
 
 @router.callback_query(F.data == "payment_help_manager")
@@ -4650,7 +4650,7 @@ async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
       f"💵 <b>Сумма к оплате: {_format_price(total_price)} USDT</b>\n\n"
       f"После оплаты нажмите кнопку проверки:"
   )
-  await render_step(callback, state, "payment.jpg", text, keyboard)
+  await render_step(callback, state, "money.jpg", text, keyboard)
 
 
 @router.callback_query(F.data == "cryptobot_check_success")
@@ -4730,7 +4730,7 @@ async def ask_for_receipt(callback: CallbackQuery, state: FSMContext):
   )
   progress_hdr = format_step_progress(5, 5, "Подтверждение оплаты")
   text = f"{progress_hdr}🧾 Отправьте фото чека или документ квитанции об оплате следующим сообщением:"
-  await render_step(callback, state, "payment.jpg", text, keyboard)
+  await render_step(callback, state, "check.jpg", text, keyboard)
 
 
 @router.message(OrderForm.receipt, F.photo)
