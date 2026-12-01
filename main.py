@@ -4890,10 +4890,9 @@ async def main():
   try:
     await bot.set_my_commands([
         BotCommand(command="start", description="Главное меню"),
-        BotCommand(command="restart", description="🔄 Перезапуск / Сброс бота"),
         BotCommand(command="order", description="Заказать услугу"),
         BotCommand(command="my_orders", description="Мои заказы"),
-        BotCommand(command="reputation", description="🛡 Гарантия"),
+        BotCommand(command="reputation", description="Гарантия"),
     ])
   except Exception as e:
     logger.warning(f"Не удалось установить команды: {e}")
