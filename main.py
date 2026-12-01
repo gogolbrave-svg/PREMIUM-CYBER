@@ -4572,7 +4572,7 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
       f"🏦 <b>Банк:</b> {card['bank']}\n"
       f"💳 <b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
       f"💡 {note_line}\n"
-      "<i>После перевода нажмите кнопку ниже для отправки чека или квитанции.</i>"
+      "<i>После перевода нажмите кнопку ниже для отправки квитанции.</i>"
   )
   keyboard = InlineKeyboardMarkup(
       inline_keyboard=[
