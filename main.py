@@ -4564,8 +4564,8 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
     text = (
         f"{progress_hdr}"
         f"💵 <b>Сумма к оплате: {local_amount:,} {config['symbol']}</b>\n\n"
-        f"🏦 <b>Банк:</b> {card['bank']}\n"
-        f"💳 <b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
+        f" <b>Банк:</b> {card['bank']}\n"
+        f" <b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
         "<i>После перевода нажмите кнопку ниже для отправки квитанции.</i>"
     )
   else:
@@ -4573,8 +4573,8 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
     text = (
         f"{progress_hdr}"
         f"💵 <b>Сумма к оплате: {local_amount:,} {config['symbol']}</b>\n\n"
-        f"🏦 <b>Банк:</b> {card['bank']}\n"
-        f"💳 <b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
+        f" <b>Банк:</b> {card['bank']}\n"
+        f" <b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
         f"💡 {note_line}\n\n"
         "<i>После перевода нажмите кнопку ниже для отправки квитанции.</i>"
     )
