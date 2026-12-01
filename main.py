@@ -4408,7 +4408,7 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
   progress_hdr = format_step_progress(4, 5, "Способ оплаты")
   payment_text = (
       f"{progress_hdr}"
-      "💳 <b>Оплата заказа</b>\n\n"
+      "⏳ <b>Оплата заказа</b>\n\n"
       f"{amount_line}\n\n"
       "Выберите удобный способ оплаты ниже 👇"
   )
