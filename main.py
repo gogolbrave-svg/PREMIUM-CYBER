@@ -6,6 +6,7 @@ import os
 import random
 import re
 import sqlite3
+import time
 import uuid
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
@@ -57,6 +58,22 @@ logger = logging.getLogger(__name__)
 
 PG_POOL = None
 DP_INSTANCE: Dispatcher | None = None
+_HTTP_SESSION: ClientSession | None = None
+_EXCHANGE_RATE_CACHE: dict[str, tuple[float, float]] = {}
+_EXCHANGE_RATE_TTL = 300.0
+_BANNER_FILES_CACHE: dict[str, str] | None = None
+
+
+async def _get_http_session() -> ClientSession:
+  global _HTTP_SESSION
+  if _HTTP_SESSION is None or _HTTP_SESSION.closed:
+    _HTTP_SESSION = ClientSession()
+  return _HTTP_SESSION
+
+
+async def _run_db_sync(func, *args, **kwargs):
+  return await asyncio.to_thread(func, *args, **kwargs)
+
 
 PROMO_CODES: dict[str, int] = {
     "BLOODYEAR": 30,
@@ -270,7 +287,7 @@ def _init_sqlite_db():
 
 async def init_db():
   global PG_POOL
-  _init_sqlite_db()
+  await _run_db_sync(_init_sqlite_db)
   if DATABASE_URL and asyncpg:
     try:
       PG_POOL = await asyncpg.create_pool(dsn=DATABASE_URL, min_size=1, max_size=5)
@@ -390,6 +407,112 @@ def _register_user_mapping(uid: int, username: str | None):
     USER_MAPPING[uid] = None
 
 
+def _load_sqlite_state_sync():
+  local_mapping = {}
+  local_known = {}
+  local_last_bcast = {}
+  local_cards = []
+  local_bills = {}
+  local_granted = {}
+  local_promo_reqs = {}
+
+  with sqlite3.connect("bot_database.db") as conn:
+    cursor = conn.cursor()
+    for uid, uname, last_seen, last_broadcast in cursor.execute(
+        "SELECT user_id, username, last_seen, last_broadcast FROM users"
+    ).fetchall():
+      uid_int = int(uid)
+      if uname:
+        clean = uname.lstrip("@")
+        local_mapping[uid_int] = clean
+        local_mapping[clean.lower()] = uid_int
+      elif uid_int not in local_mapping:
+        local_mapping[uid_int] = None
+      if last_seen:
+        try:
+          local_known[uid_int] = datetime.datetime.fromisoformat(last_seen)
+        except Exception:
+          local_known[uid_int] = datetime.datetime.now()
+      if last_broadcast:
+        try:
+          local_last_bcast[uid_int] = datetime.datetime.fromisoformat(last_broadcast)
+        except Exception:
+          pass
+
+    for (uid,) in cursor.execute("SELECT DISTINCT user_id FROM orders WHERE user_id IS NOT NULL").fetchall():
+      uid_int = int(uid)
+      if uid_int not in local_mapping:
+        local_mapping[uid_int] = None
+      if uid_int not in local_known:
+        local_known[uid_int] = datetime.datetime.now()
+
+    for details, bank, country, frozen_until in cursor.execute(
+        "SELECT details, bank, country, frozen_until FROM card_details"
+    ).fetchall():
+      local_cards.append({
+          "details": details,
+          "bank": bank,
+          "country": country,
+          "frozen_until": datetime.datetime.fromisoformat(frozen_until) if frozen_until else None,
+      })
+
+    for uid, sname, price, tuser in cursor.execute(
+        "SELECT user_id, service_name, total_price, target_username FROM pending_bills"
+    ).fetchall():
+      local_bills[int(uid)] = {
+          "service_name": sname,
+          "total_price": float(price),
+          "base_price": float(price),
+          "target_username": tuser,
+      }
+
+    reminders_data = [
+        (int(r[0]), r[1])
+        for r in cursor.execute("SELECT user_id, remind_at FROM abandoned_reminders").fetchall()
+    ]
+
+    for uid, pcode, dpct, gat in cursor.execute(
+        "SELECT user_id, promo_code, discount_pct, granted_at FROM promo_granted"
+    ).fetchall():
+      uid_int = int(uid)
+      local_granted[uid_int] = {
+          "user_id": uid_int,
+          "promo_code": pcode,
+          "discount_pct": int(dpct),
+          "granted_at": gat,
+      }
+
+    for row in cursor.execute(
+        """
+          SELECT request_id, user_id, promo_code, discount_pct, base_amount,
+                 service_name, target_info, status, created_at
+          FROM promo_requests WHERE status = 'pending'
+      """
+    ).fetchall():
+      local_promo_reqs[row[0]] = {
+          "request_id": row[0],
+          "user_id": int(row[1]),
+          "promo_code": row[2],
+          "discount_pct": int(row[3]),
+          "base_amount": float(row[4]),
+          "service_name": row[5],
+          "target_info": row[6],
+          "status": row[7],
+          "created_at": row[8],
+      }
+
+  return (
+      local_mapping,
+      local_known,
+      local_last_bcast,
+      local_cards,
+      local_bills,
+      reminders_data,
+      local_granted,
+      local_promo_reqs,
+  )
+
+
 async def load_persistent_state(bot: Bot | None = None):
   USER_MAPPING.clear()
   KNOWN_USERS.clear()
@@ -475,87 +598,25 @@ async def load_persistent_state(bot: Bot | None = None):
             "created_at": r["created_at"],
         }
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      cursor = conn.cursor()
-      for uid, uname, last_seen, last_broadcast in cursor.execute(
-          "SELECT user_id, username, last_seen, last_broadcast FROM users"
-      ).fetchall():
-        uid_int = int(uid)
-        _register_user_mapping(uid_int, uname)
-        if last_seen:
-          try:
-            KNOWN_USERS[uid_int] = datetime.datetime.fromisoformat(last_seen)
-          except Exception:
-            KNOWN_USERS[uid_int] = datetime.datetime.now()
-        if last_broadcast:
-          try:
-            LAST_BROADCAST[uid_int] = datetime.datetime.fromisoformat(last_broadcast)
-          except Exception:
-            pass
-
-      for (uid,) in cursor.execute("SELECT DISTINCT user_id FROM orders WHERE user_id IS NOT NULL").fetchall():
-        uid_int = int(uid)
-        if uid_int not in USER_MAPPING:
-          _register_user_mapping(uid_int, None)
-        if uid_int not in KNOWN_USERS:
-          KNOWN_USERS[uid_int] = datetime.datetime.now()
-
-      CARD_DETAILS.clear()
-      for details, bank, country, frozen_until in cursor.execute(
-          "SELECT details, bank, country, frozen_until FROM card_details"
-      ).fetchall():
-        CARD_DETAILS.append({
-            "details": details,
-            "bank": bank,
-            "country": country,
-            "frozen_until": datetime.datetime.fromisoformat(frozen_until) if frozen_until else None,
-        })
-
-      PENDING_BILLS.clear()
-      for uid, sname, price, tuser in cursor.execute(
-          "SELECT user_id, service_name, total_price, target_username FROM pending_bills"
-      ).fetchall():
-        PENDING_BILLS[int(uid)] = {
-            "service_name": sname,
-            "total_price": float(price),
-            "base_price": float(price),
-            "target_username": tuser,
-        }
-
-      reminders_data = [
-          (int(r[0]), r[1])
-          for r in cursor.execute("SELECT user_id, remind_at FROM abandoned_reminders").fetchall()
-      ]
-
-      for uid, pcode, dpct, gat in cursor.execute(
-          "SELECT user_id, promo_code, discount_pct, granted_at FROM promo_granted"
-      ).fetchall():
-        uid_int = int(uid)
-        GRANTED_PROMO_DISCOUNTS[uid_int] = {
-            "user_id": uid_int,
-            "promo_code": pcode,
-            "discount_pct": int(dpct),
-            "granted_at": gat,
-        }
-
-      for row in cursor.execute(
-          """
-            SELECT request_id, user_id, promo_code, discount_pct, base_amount,
-                   service_name, target_info, status, created_at
-            FROM promo_requests WHERE status = 'pending'
-        """
-      ).fetchall():
-        PENDING_PROMO_REQUESTS[row[0]] = {
-            "request_id": row[0],
-            "user_id": int(row[1]),
-            "promo_code": row[2],
-            "discount_pct": int(row[3]),
-            "base_amount": float(row[4]),
-            "service_name": row[5],
-            "target_info": row[6],
-            "status": row[7],
-            "created_at": row[8],
-        }
+    (
+        local_mapping,
+        local_known,
+        local_last_bcast,
+        local_cards,
+        local_bills,
+        reminders_data,
+        local_granted,
+        local_promo_reqs,
+    ) = await _run_db_sync(_load_sqlite_state_sync)
+    USER_MAPPING.update(local_mapping)
+    KNOWN_USERS.update(local_known)
+    LAST_BROADCAST.update(local_last_bcast)
+    CARD_DETAILS.clear()
+    CARD_DETAILS.extend(local_cards)
+    PENDING_BILLS.clear()
+    PENDING_BILLS.update(local_bills)
+    GRANTED_PROMO_DISCOUNTS.update(local_granted)
+    PENDING_PROMO_REQUESTS.update(local_promo_reqs)
 
   for uid, promo_info in list(GRANTED_PROMO_DISCOUNTS.items()):
     if uid in PENDING_BILLS:
@@ -584,6 +645,21 @@ async def load_persistent_state(bot: Bot | None = None):
       )
 
 
+def _save_user_sqlite_sync(user_id: int, clean_username: str | None, now_iso: str):
+  with sqlite3.connect("bot_database.db") as conn:
+    conn.execute(
+        """
+          INSERT INTO users (user_id, username, last_seen, last_broadcast)
+          VALUES (?, ?, ?, NULL)
+          ON CONFLICT(user_id) DO UPDATE SET
+              username = COALESCE(excluded.username, users.username),
+              last_seen = excluded.last_seen
+      """,
+        (user_id, clean_username, now_iso),
+    )
+    conn.commit()
+
+
 async def save_user_to_db(user):
   if not user:
     return
@@ -607,18 +683,21 @@ async def save_user_to_db(user):
           now_iso,
       )
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute(
-          """
-            INSERT INTO users (user_id, username, last_seen, last_broadcast)
-            VALUES (?, ?, ?, NULL)
-            ON CONFLICT(user_id) DO UPDATE SET
-                username = COALESCE(excluded.username, users.username),
-                last_seen = excluded.last_seen
-        """,
-          (user.id, clean_username, now_iso),
-      )
-      conn.commit()
+    await _run_db_sync(_save_user_sqlite_sync, user.id, clean_username, now_iso)
+
+
+def _save_last_broadcast_sqlite_sync(user_id: int, iso_str: str):
+  with sqlite3.connect("bot_database.db") as conn:
+    conn.execute(
+        """
+          INSERT INTO users (user_id, username, last_seen, last_broadcast)
+          VALUES (?, NULL, ?, ?)
+          ON CONFLICT(user_id) DO UPDATE SET
+              last_broadcast = excluded.last_broadcast
+      """,
+        (user_id, iso_str, iso_str),
+    )
+    conn.commit()
 
 
 async def save_last_broadcast_db(user_id: int, dt: datetime.datetime):
@@ -637,17 +716,20 @@ async def save_last_broadcast_db(user_id: int, dt: datetime.datetime):
           iso_str,
       )
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute(
-          """
-            INSERT INTO users (user_id, username, last_seen, last_broadcast)
-            VALUES (?, NULL, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                last_broadcast = excluded.last_broadcast
-        """,
-          (user_id, iso_str, iso_str),
-      )
-      conn.commit()
+    await _run_db_sync(_save_last_broadcast_sqlite_sync, user_id, iso_str)
+
+
+def _save_abandoned_reminder_sqlite_sync(user_id: int, iso_str: str):
+  with sqlite3.connect("bot_database.db") as conn:
+    conn.execute(
+        """
+          INSERT INTO abandoned_reminders (user_id, remind_at)
+          VALUES (?, ?)
+          ON CONFLICT(user_id) DO UPDATE SET remind_at = excluded.remind_at
+      """,
+        (user_id, iso_str),
+    )
+    conn.commit()
 
 
 async def save_abandoned_reminder_db(user_id: int, remind_at: datetime.datetime):
@@ -666,16 +748,13 @@ async def save_abandoned_reminder_db(user_id: int, remind_at: datetime.datetime)
           iso_str,
       )
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute(
-          """
-            INSERT INTO abandoned_reminders (user_id, remind_at)
-            VALUES (?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET remind_at = excluded.remind_at
-        """,
-          (user_id, iso_str),
-      )
-      conn.commit()
+    await _run_db_sync(_save_abandoned_reminder_sqlite_sync, user_id, iso_str)
+
+
+def _delete_abandoned_reminder_sqlite_sync(user_id: int):
+  with sqlite3.connect("bot_database.db") as conn:
+    conn.execute("DELETE FROM abandoned_reminders WHERE user_id = ?", (user_id,))
+    conn.commit()
 
 
 async def delete_abandoned_reminder_db(user_id: int):
@@ -683,9 +762,23 @@ async def delete_abandoned_reminder_db(user_id: int):
     async with PG_POOL.acquire() as conn:
       await conn.execute("DELETE FROM abandoned_reminders WHERE user_id = $1", user_id)
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute("DELETE FROM abandoned_reminders WHERE user_id = ?", (user_id,))
-      conn.commit()
+    await _run_db_sync(_delete_abandoned_reminder_sqlite_sync, user_id)
+
+
+def _add_order_sqlite_sync(
+    user_id: int, service_name: str, total_price: float, status: str, date_str: str, target_info: str
+):
+  with sqlite3.connect("bot_database.db") as conn:
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+          INSERT INTO orders (user_id, service_name, total_price, status, created_at, target_info)
+          VALUES (?, ?, ?, ?, ?, ?)
+      """,
+        (user_id, service_name, total_price, status, date_str, target_info),
+    )
+    conn.commit()
+    return cursor.lastrowid
 
 
 async def add_order_to_db(
@@ -708,17 +801,25 @@ async def add_order_to_db(
           target_info,
       )
       return row["id"] if row else None
+  return await _run_db_sync(
+      _add_order_sqlite_sync, user_id, service_name, total_price, status, date_str, target_info
+  )
+
+
+def _set_user_orders_status_sqlite_sync(user_id: int, new_status: str) -> tuple[int, list[str]]:
+  service_names: list[str] = []
   with sqlite3.connect("bot_database.db") as conn:
     cursor = conn.cursor()
+    rows = cursor.execute("SELECT service_name FROM orders WHERE user_id = ?", (user_id,)).fetchall()
+    for r in rows:
+      if r[0] and r[0] not in service_names:
+        service_names.append(r[0])
     cursor.execute(
-        """
-          INSERT INTO orders (user_id, service_name, total_price, status, created_at, target_info)
-          VALUES (?, ?, ?, ?, ?, ?)
-      """,
-        (user_id, service_name, total_price, status, date_str, target_info),
+        "UPDATE orders SET status = ? WHERE user_id = ?",
+        (new_status, user_id),
     )
     conn.commit()
-    return cursor.lastrowid
+    return cursor.rowcount, service_names
 
 
 async def set_user_orders_status_db(user_id: int, new_status: str) -> tuple[int, list[str]]:
@@ -739,19 +840,7 @@ async def set_user_orders_status_db(user_id: int, new_status: str) -> tuple[int,
       except Exception:
         cnt = len(rows)
       return cnt, service_names
-  else:
-    with sqlite3.connect("bot_database.db") as conn:
-      cursor = conn.cursor()
-      rows = cursor.execute("SELECT service_name FROM orders WHERE user_id = ?", (user_id,)).fetchall()
-      for r in rows:
-        if r[0] and r[0] not in service_names:
-          service_names.append(r[0])
-      cursor.execute(
-          "UPDATE orders SET status = ? WHERE user_id = ?",
-          (new_status, user_id),
-      )
-      conn.commit()
-      return cursor.rowcount, service_names
+  return await _run_db_sync(_set_user_orders_status_sqlite_sync, user_id, new_status)
 
 
 async def set_user_orders_in_work_db(user_id: int) -> tuple[int, list[str]]:
@@ -760,6 +849,30 @@ async def set_user_orders_in_work_db(user_id: int) -> tuple[int, list[str]]:
 
 async def set_user_orders_completed_db(user_id: int) -> tuple[int, list[str]]:
   return await set_user_orders_status_db(user_id, "✅ Выполнен")
+
+
+def _get_user_orders_sqlite_sync(user_id: int):
+  with sqlite3.connect("bot_database.db") as conn:
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+          SELECT id, service_name, total_price, status, created_at, target_info 
+          FROM orders WHERE user_id = ? ORDER BY id DESC
+      """,
+        (user_id,),
+    )
+    rows = cursor.fetchall()
+    return [
+        {
+            "id": row[0],
+            "service_name": row[1],
+            "total_price": row[2],
+            "status": row[3],
+            "created_at": row[4],
+            "target_info": row[5],
+        }
+        for row in rows
+    ]
 
 
 async def get_user_orders_from_db(user_id: int):
@@ -783,25 +896,27 @@ async def get_user_orders_from_db(user_id: int):
           }
           for r in rows
       ]
+  return await _run_db_sync(_get_user_orders_sqlite_sync, user_id)
 
+
+def _get_all_orders_sqlite_sync():
   with sqlite3.connect("bot_database.db") as conn:
     cursor = conn.cursor()
-    cursor.execute(
+    rows = cursor.execute(
         """
-          SELECT id, service_name, total_price, status, created_at, target_info 
-          FROM orders WHERE user_id = ? ORDER BY id DESC
-      """,
-        (user_id,),
-    )
-    rows = cursor.fetchall()
+          SELECT id, user_id, service_name, total_price, status, created_at, target_info
+          FROM orders ORDER BY id DESC
+      """
+    ).fetchall()
     return [
         {
             "id": row[0],
-            "service_name": row[1],
-            "total_price": row[2],
-            "status": row[3],
-            "created_at": row[4],
-            "target_info": row[5],
+            "user_id": int(row[1]),
+            "service_name": row[2],
+            "total_price": row[3],
+            "status": row[4],
+            "created_at": row[5],
+            "target_info": row[6],
         }
         for row in rows
     ]
@@ -828,27 +943,15 @@ async def get_all_orders_from_db():
           }
           for r in rows
       ]
+  return await _run_db_sync(_get_all_orders_sqlite_sync)
 
+
+def _get_users_and_bans_counts_sqlite_sync() -> tuple[int, int]:
   with sqlite3.connect("bot_database.db") as conn:
     cursor = conn.cursor()
-    rows = cursor.execute(
-        """
-          SELECT id, user_id, service_name, total_price, status, created_at, target_info
-          FROM orders ORDER BY id DESC
-      """
-    ).fetchall()
-    return [
-        {
-            "id": row[0],
-            "user_id": int(row[1]),
-            "service_name": row[2],
-            "total_price": row[3],
-            "status": row[4],
-            "created_at": row[5],
-            "target_info": row[6],
-        }
-        for row in rows
-    ]
+    users_row = cursor.execute("SELECT COUNT(*) FROM users").fetchone()
+    bans_row = cursor.execute("SELECT COUNT(*) FROM banned_users").fetchone()
+    return int(users_row[0] if users_row else 0), int(bans_row[0] if bans_row else 0)
 
 
 async def get_users_and_bans_counts() -> tuple[int, int]:
@@ -857,12 +960,17 @@ async def get_users_and_bans_counts() -> tuple[int, int]:
       users_cnt = await conn.fetchval("SELECT COUNT(*) FROM users")
       bans_cnt = await conn.fetchval("SELECT COUNT(*) FROM banned_users")
       return int(users_cnt or 0), int(bans_cnt or 0)
+  return await _run_db_sync(_get_users_and_bans_counts_sqlite_sync)
 
+
+def _is_user_banned_sqlite_sync(target_ids: list[int]) -> bool:
   with sqlite3.connect("bot_database.db") as conn:
     cursor = conn.cursor()
-    users_row = cursor.execute("SELECT COUNT(*) FROM users").fetchone()
-    bans_row = cursor.execute("SELECT COUNT(*) FROM banned_users").fetchone()
-    return int(users_row[0] if users_row else 0), int(bans_row[0] if bans_row else 0)
+    for tid in target_ids:
+      cursor.execute("SELECT 1 FROM banned_users WHERE user_id = ?", (tid,))
+      if cursor.fetchone() is not None:
+        return True
+    return False
 
 
 async def is_user_banned(user_id: int, username: str | None = None) -> bool:
@@ -879,13 +987,13 @@ async def is_user_banned(user_id: int, username: str | None = None) -> bool:
         if row is not None:
           return True
       return False
+  return await _run_db_sync(_is_user_banned_sqlite_sync, list(target_ids))
+
+
+def _ban_user_sqlite_sync(user_id: int):
   with sqlite3.connect("bot_database.db") as conn:
-    cursor = conn.cursor()
-    for tid in target_ids:
-      cursor.execute("SELECT 1 FROM banned_users WHERE user_id = ?", (tid,))
-      if cursor.fetchone() is not None:
-        return True
-    return False
+    conn.execute("INSERT OR IGNORE INTO banned_users (user_id) VALUES (?)", (user_id,))
+    conn.commit()
 
 
 async def ban_user_in_db(user_id: int):
@@ -894,9 +1002,13 @@ async def ban_user_in_db(user_id: int):
     async with PG_POOL.acquire() as conn:
       await conn.execute("INSERT INTO banned_users (user_id) VALUES ($1) ON CONFLICT DO NOTHING", user_id)
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute("INSERT OR IGNORE INTO banned_users (user_id) VALUES (?)", (user_id,))
-      conn.commit()
+    await _run_db_sync(_ban_user_sqlite_sync, user_id)
+
+
+def _unban_user_sqlite_sync(user_id: int):
+  with sqlite3.connect("bot_database.db") as conn:
+    conn.execute("DELETE FROM banned_users WHERE user_id = ?", (user_id,))
+    conn.commit()
 
 
 async def unban_user_in_db(user_id: int):
@@ -905,9 +1017,7 @@ async def unban_user_in_db(user_id: int):
     async with PG_POOL.acquire() as conn:
       await conn.execute("DELETE FROM banned_users WHERE user_id = $1", user_id)
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute("DELETE FROM banned_users WHERE user_id = ?", (user_id,))
-      conn.commit()
+    await _run_db_sync(_unban_user_sqlite_sync, user_id)
 
 
 async def _purge_user_active_processes(bot: Bot, user_id: int):
@@ -945,6 +1055,22 @@ async def _purge_user_active_processes(bot: Bot, user_id: int):
       logger.warning(f"Не удалось очистить FSM забаненного {user_id}: {e}")
 
 
+def _save_pending_bill_sqlite_sync(user_id: int, service_name: str, total_price: float, target_username: str):
+  with sqlite3.connect("bot_database.db") as conn:
+    conn.execute(
+        """
+          INSERT INTO pending_bills (user_id, service_name, total_price, target_username)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(user_id) DO UPDATE SET
+              service_name = excluded.service_name,
+              total_price = excluded.total_price,
+              target_username = excluded.target_username
+      """,
+        (user_id, service_name, total_price, target_username),
+    )
+    conn.commit()
+
+
 async def save_pending_bill_db(user_id: int, bill: dict):
   if PG_POOL:
     async with PG_POOL.acquire() as conn:
@@ -963,19 +1089,19 @@ async def save_pending_bill_db(user_id: int, bill: dict):
           bill["target_username"],
       )
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute(
-          """
-            INSERT INTO pending_bills (user_id, service_name, total_price, target_username)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                service_name = excluded.service_name,
-                total_price = excluded.total_price,
-                target_username = excluded.target_username
-        """,
-          (user_id, bill["service_name"], bill["total_price"], bill["target_username"]),
-      )
-      conn.commit()
+    await _run_db_sync(
+        _save_pending_bill_sqlite_sync,
+        user_id,
+        bill["service_name"],
+        bill["total_price"],
+        bill["target_username"],
+    )
+
+
+def _delete_pending_bill_sqlite_sync(user_id: int):
+  with sqlite3.connect("bot_database.db") as conn:
+    conn.execute("DELETE FROM pending_bills WHERE user_id = ?", (user_id,))
+    conn.commit()
 
 
 async def delete_pending_bill_db(user_id: int):
@@ -983,20 +1109,34 @@ async def delete_pending_bill_db(user_id: int):
     async with PG_POOL.acquire() as conn:
       await conn.execute("DELETE FROM pending_bills WHERE user_id = $1", user_id)
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute("DELETE FROM pending_bills WHERE user_id = ?", (user_id,))
-      conn.commit()
+    await _run_db_sync(_delete_pending_bill_sqlite_sync, user_id)
 
 
 # === ЛОГИКА ПРОМОКОДОВ (ПЕРВЫЙ ЗАКАЗ, ОДИН РАЗ, РУЧНОЕ ОДОБРЕНИЕ, СОХРАНЕНИЕ ДО ОПЛАТЫ) ===
+def _user_has_any_order_sqlite_sync(user_id: int) -> bool:
+  with sqlite3.connect("bot_database.db") as conn:
+    row = conn.execute("SELECT COUNT(*) FROM orders WHERE user_id = ?", (int(user_id),)).fetchone()
+    return int(row[0] if row else 0) > 0
+
+
 async def _user_has_any_order_db(user_id: int) -> bool:
   if PG_POOL:
     async with PG_POOL.acquire() as conn:
       cnt = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE user_id = $1", int(user_id))
       return int(cnt or 0) > 0
+  return await _run_db_sync(_user_has_any_order_sqlite_sync, user_id)
+
+
+def _save_granted_promo_sqlite_sync(uid: int, promo_code: str, discount_pct: int, now_str: str):
   with sqlite3.connect("bot_database.db") as conn:
-    row = conn.execute("SELECT COUNT(*) FROM orders WHERE user_id = ?", (int(user_id),)).fetchone()
-    return int(row[0] if row else 0) > 0
+    conn.execute(
+        """
+          INSERT OR REPLACE INTO promo_granted (user_id, promo_code, discount_pct, granted_at)
+          VALUES (?, ?, ?, ?)
+      """,
+        (uid, promo_code, int(discount_pct), now_str),
+    )
+    conn.commit()
 
 
 async def _save_granted_promo_db(user_id: int, promo_code: str, discount_pct: int):
@@ -1025,15 +1165,13 @@ async def _save_granted_promo_db(user_id: int, promo_code: str, discount_pct: in
           now_str,
       )
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute(
-          """
-            INSERT OR REPLACE INTO promo_granted (user_id, promo_code, discount_pct, granted_at)
-            VALUES (?, ?, ?, ?)
-        """,
-          (uid, promo_code, int(discount_pct), now_str),
-      )
-      conn.commit()
+    await _run_db_sync(_save_granted_promo_sqlite_sync, uid, promo_code, int(discount_pct), now_str)
+
+
+def _delete_granted_promo_sqlite_sync(uid: int):
+  with sqlite3.connect("bot_database.db") as conn:
+    conn.execute("DELETE FROM promo_granted WHERE user_id = ?", (uid,))
+    conn.commit()
 
 
 async def _delete_granted_promo_db(user_id: int):
@@ -1043,9 +1181,23 @@ async def _delete_granted_promo_db(user_id: int):
     async with PG_POOL.acquire() as conn:
       await conn.execute("DELETE FROM promo_granted WHERE user_id = $1", uid)
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute("DELETE FROM promo_granted WHERE user_id = ?", (uid,))
-      conn.commit()
+    await _run_db_sync(_delete_granted_promo_sqlite_sync, uid)
+
+
+def _get_granted_promo_sqlite_sync(uid: int) -> dict | None:
+  with sqlite3.connect("bot_database.db") as conn:
+    row = conn.execute(
+        "SELECT user_id, promo_code, discount_pct, granted_at FROM promo_granted WHERE user_id = ?",
+        (uid,),
+    ).fetchone()
+    if row:
+      return {
+          "user_id": int(row[0]),
+          "promo_code": row[1],
+          "discount_pct": int(row[2]),
+          "granted_at": row[3],
+      }
+    return None
 
 
 async def _get_active_granted_promo(user_id: int) -> dict | None:
@@ -1079,21 +1231,27 @@ async def _get_active_granted_promo(user_id: int) -> dict | None:
         GRANTED_PROMO_DISCOUNTS[uid] = info
         return info
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      row = conn.execute(
-          "SELECT user_id, promo_code, discount_pct, granted_at FROM promo_granted WHERE user_id = ?",
-          (uid,),
-      ).fetchone()
-      if row:
-        info = {
-            "user_id": int(row[0]),
-            "promo_code": row[1],
-            "discount_pct": int(row[2]),
-            "granted_at": row[3],
-        }
-        GRANTED_PROMO_DISCOUNTS[uid] = info
-        return info
+    info = await _run_db_sync(_get_granted_promo_sqlite_sync, uid)
+    if info:
+      GRANTED_PROMO_DISCOUNTS[uid] = info
+      return info
   return None
+
+
+def _get_promo_redemption_sqlite_sync(user_id: int) -> dict | None:
+  with sqlite3.connect("bot_database.db") as conn:
+    row = conn.execute(
+        "SELECT user_id, promo_code, discount_pct, redeemed_at FROM promo_redemptions WHERE user_id = ?",
+        (int(user_id),),
+    ).fetchone()
+    if row:
+      return {
+          "user_id": int(row[0]),
+          "promo_code": row[1],
+          "discount_pct": int(row[2]),
+          "redeemed_at": row[3],
+      }
+    return None
 
 
 async def _get_promo_redemption_db(user_id: int) -> dict | None:
@@ -1111,19 +1269,19 @@ async def _get_promo_redemption_db(user_id: int) -> dict | None:
             "redeemed_at": row["redeemed_at"],
         }
       return None
+  return await _run_db_sync(_get_promo_redemption_sqlite_sync, user_id)
+
+
+def _record_promo_redemption_sqlite_sync(user_id: int, promo_code: str, discount_pct: int, now_str: str):
   with sqlite3.connect("bot_database.db") as conn:
-    row = conn.execute(
-        "SELECT user_id, promo_code, discount_pct, redeemed_at FROM promo_redemptions WHERE user_id = ?",
-        (int(user_id),),
-    ).fetchone()
-    if row:
-      return {
-          "user_id": int(row[0]),
-          "promo_code": row[1],
-          "discount_pct": int(row[2]),
-          "redeemed_at": row[3],
-      }
-    return None
+    conn.execute(
+        """
+          INSERT OR IGNORE INTO promo_redemptions (user_id, promo_code, discount_pct, redeemed_at)
+          VALUES (?, ?, ?, ?)
+      """,
+        (int(user_id), promo_code, int(discount_pct), now_str),
+    )
+    conn.commit()
 
 
 async def _record_promo_redemption_db(user_id: int, promo_code: str, discount_pct: int):
@@ -1142,15 +1300,7 @@ async def _record_promo_redemption_db(user_id: int, promo_code: str, discount_pc
           now_str,
       )
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute(
-          """
-            INSERT OR IGNORE INTO promo_redemptions (user_id, promo_code, discount_pct, redeemed_at)
-            VALUES (?, ?, ?, ?)
-        """,
-          (int(user_id), promo_code, int(discount_pct), now_str),
-      )
-      conn.commit()
+    await _run_db_sync(_record_promo_redemption_sqlite_sync, user_id, promo_code, discount_pct, now_str)
 
 
 async def _consume_promo_discount_after_payment(user_id: int):
@@ -1166,6 +1316,30 @@ async def _consume_promo_discount_after_payment(user_id: int):
     journey.pop("promo_code", None)
     journey.pop("discount_pct", None)
     journey.pop("base_price", None)
+
+
+def _save_promo_request_sqlite_sync(req: dict):
+  with sqlite3.connect("bot_database.db") as conn:
+    conn.execute(
+        """
+          INSERT OR REPLACE INTO promo_requests (
+              request_id, user_id, promo_code, discount_pct, base_amount,
+              service_name, target_info, status, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      """,
+        (
+            req["request_id"],
+            int(req["user_id"]),
+            req["promo_code"],
+            int(req["discount_pct"]),
+            float(req["base_amount"]),
+            req["service_name"],
+            req["target_info"],
+            req["status"],
+            req["created_at"],
+        ),
+    )
+    conn.commit()
 
 
 async def _save_promo_request_db(req: dict):
@@ -1190,27 +1364,7 @@ async def _save_promo_request_db(req: dict):
           req["created_at"],
       )
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute(
-          """
-            INSERT OR REPLACE INTO promo_requests (
-                request_id, user_id, promo_code, discount_pct, base_amount,
-                service_name, target_info, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-          (
-              req["request_id"],
-              int(req["user_id"]),
-              req["promo_code"],
-              int(req["discount_pct"]),
-              float(req["base_amount"]),
-              req["service_name"],
-              req["target_info"],
-              req["status"],
-              req["created_at"],
-          ),
-      )
-      conn.commit()
+    await _run_db_sync(_save_promo_request_sqlite_sync, req)
 
 
 def _calculate_discounted_price(base_price: float | int, discount_pct: int) -> float:
@@ -1223,6 +1377,15 @@ def _calculate_discounted_price(base_price: float | int, discount_pct: int) -> f
   return discounted
 
 
+def _add_card_sqlite_sync(details: str, bank: str, country: str):
+  with sqlite3.connect("bot_database.db") as conn:
+    conn.execute(
+        "INSERT INTO card_details (details, bank, country, frozen_until) VALUES (?, ?, ?, NULL)",
+        (details, bank, country),
+    )
+    conn.commit()
+
+
 async def add_card_db(details: str, bank: str, country: str):
   if PG_POOL:
     async with PG_POOL.acquire() as conn:
@@ -1233,12 +1396,23 @@ async def add_card_db(details: str, bank: str, country: str):
           country,
       )
   else:
-    with sqlite3.connect("bot_database.db") as conn:
+    await _run_db_sync(_add_card_sqlite_sync, details, bank, country)
+
+
+def _sync_card_details_sqlite_sync(cards_snapshot: list[dict]):
+  with sqlite3.connect("bot_database.db") as conn:
+    conn.execute("DELETE FROM card_details")
+    for c in cards_snapshot:
       conn.execute(
-          "INSERT INTO card_details (details, bank, country, frozen_until) VALUES (?, ?, ?, NULL)",
-          (details, bank, country),
+          "INSERT INTO card_details (details, bank, country, frozen_until) VALUES (?, ?, ?, ?)",
+          (
+              c["details"],
+              c["bank"],
+              c["country"],
+              c["frozen_until"].isoformat() if c["frozen_until"] else None,
+          ),
       )
-      conn.commit()
+    conn.commit()
 
 
 async def sync_card_details_db():
@@ -1255,19 +1429,8 @@ async def sync_card_details_db():
               c["frozen_until"].isoformat() if c["frozen_until"] else None,
           )
   else:
-    with sqlite3.connect("bot_database.db") as conn:
-      conn.execute("DELETE FROM card_details")
-      for c in CARD_DETAILS:
-        conn.execute(
-            "INSERT INTO card_details (details, bank, country, frozen_until) VALUES (?, ?, ?, ?)",
-            (
-                c["details"],
-                c["bank"],
-                c["country"],
-                c["frozen_until"].isoformat() if c["frozen_until"] else None,
-            ),
-        )
-      conn.commit()
+    snapshot = list(CARD_DETAILS)
+    await _run_db_sync(_sync_card_details_sqlite_sync, snapshot)
 
 
 # === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
@@ -1462,22 +1625,25 @@ async def track_client_step(
   }
 
 
-def _build_client_journey_summary(user_id: int, order_status_override: str | None = None) -> str:
+def _get_journey_order_stats_sqlite_sync(user_id: int) -> tuple[int, str | None]:
+  with sqlite3.connect("bot_database.db") as conn:
+    row = conn.execute("SELECT COUNT(*) FROM orders WHERE user_id = ?", (user_id,)).fetchone()
+    orders_count = int(row[0]) if row else 0
+    last_row = conn.execute(
+        "SELECT status, service_name, total_price, target_info FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+        (user_id,),
+    ).fetchone()
+    last_order_status = last_row[0] if last_row else None
+    return orders_count, last_order_status
+
+
+async def _build_client_journey_summary(user_id: int, order_status_override: str | None = None) -> str:
   j = CLIENT_JOURNEY.get(user_id) or {}
   pending_bill = PENDING_BILLS.get(user_id)
   orders_count = 0
   last_order_status = None
   try:
-    with sqlite3.connect("bot_database.db") as conn:
-      row = conn.execute("SELECT COUNT(*) FROM orders WHERE user_id = ?", (user_id,)).fetchone()
-      if row:
-        orders_count = int(row[0])
-      last_row = conn.execute(
-          "SELECT status, service_name, total_price, target_info FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 1",
-          (user_id,),
-      ).fetchone()
-      if last_row:
-        last_order_status = last_row[0]
+    orders_count, last_order_status = await _run_db_sync(_get_journey_order_stats_sqlite_sync, user_id)
   except Exception:
     pass
 
@@ -1670,7 +1836,7 @@ async def _deliver_to_client_safely(bot: Bot, target_user_id: int, text: str, re
         parse_mode="HTML",
     )
   except Exception:
-    await asyncio.sleep(0.4)
+    await asyncio.sleep(0.15)
     return await bot.send_message(
         chat_id=target_user_id,
         text=text,
@@ -1738,11 +1904,11 @@ async def _issue_bill_to_client(
 
   if promo_code and discount_pct > 0 and base_amount > final_amount:
     price_line = (
-        f"• К оплате: <s>{_format_price(base_amount)}$</s> → <b>{_format_price(final_amount)}$</b> "
+        f"💵 <b>Сумма к оплате: <s>{_format_price(base_amount)}$</s> → {_format_price(final_amount)}$</b> "
         f"<i>(промокод <b>{promo_code}</b> -{discount_pct}%)</i>"
     )
   else:
-    price_line = f"• К оплате: <b>{_format_price(final_amount)}$</b>"
+    price_line = f"💵 <b>Сумма к оплате: {_format_price(final_amount)}$</b>"
 
   parts_text = []
   if accompanying_text:
@@ -1957,17 +2123,10 @@ def get_next_card(country: str):
 
 
 async def get_exchange_rate(target_currency: str) -> float:
-  url = "https://open.er-api.com/v6/latest/USD"
-  try:
-    async with ClientSession() as session:
-      async with session.get(url, timeout=5) as response:
-        if response.status == 200:
-          data = await response.json()
-          rates = data.get("rates", {})
-          if target_currency in rates:
-            return float(rates[target_currency])
-  except Exception as e:
-    logger.warning(f"Не удалось получить курс для {target_currency}: {e}")
+  now_ts = time.monotonic()
+  cached = _EXCHANGE_RATE_CACHE.get(target_currency)
+  if cached and (now_ts - cached[1]) < _EXCHANGE_RATE_TTL:
+    return cached[0]
 
   fallback_rates = {
       "RUB": 95.0,
@@ -1975,7 +2134,26 @@ async def get_exchange_rate(target_currency: str) -> float:
       "KZT": 480.0,
       "UAH": 41.5,
   }
-  return fallback_rates.get(target_currency, 1.0)
+  url = "https://open.er-api.com/v6/latest/USD"
+  try:
+    session = await _get_http_session()
+    async with session.get(url, timeout=2.5) as response:
+      if response.status == 200:
+        data = await response.json()
+        rates = data.get("rates", {})
+        for code, val in rates.items():
+          if isinstance(val, (int, float)):
+            _EXCHANGE_RATE_CACHE[code] = (float(val), now_ts)
+        if target_currency in rates:
+          rate_val = float(rates[target_currency])
+          _EXCHANGE_RATE_CACHE[target_currency] = (rate_val, now_ts)
+          return rate_val
+  except Exception as e:
+    logger.warning(f"Не удалось получить курс для {target_currency}: {e}")
+
+  rate_val = fallback_rates.get(target_currency, 1.0)
+  _EXCHANGE_RATE_CACHE[target_currency] = (rate_val, now_ts)
+  return rate_val
 
 
 # === ГАРАНТИЯ И ПОКАЗАТЕЛИ ===
@@ -1992,14 +2170,22 @@ def get_reputation_stats():
 
 
 # === ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ ПОИСКА БАННЕРА ===
-def get_banner_path(banner_name: str):
-  base_name = os.path.splitext(banner_name)[0]
+def _get_banner_map() -> dict[str, str]:
+  global _BANNER_FILES_CACHE
+  if _BANNER_FILES_CACHE is not None:
+    return _BANNER_FILES_CACHE
+  mapping: dict[str, str] = {}
   if os.path.exists("banners"):
     for filename in os.listdir("banners"):
       name_without_ext = os.path.splitext(filename)[0]
-      if name_without_ext.lower() == base_name.lower():
-        return os.path.join("banners", filename)
-  return None
+      mapping[name_without_ext.lower()] = os.path.join("banners", filename)
+  _BANNER_FILES_CACHE = mapping
+  return mapping
+
+
+def get_banner_path(banner_name: str):
+  base_name = os.path.splitext(banner_name)[0].lower()
+  return _get_banner_map().get(base_name)
 
 
 # === РЕНДЕРИНГ ЭКРАНОВ ===
@@ -2017,12 +2203,12 @@ async def render_step(
   bot_msg_id = data.get("bot_msg_id")
 
   photo_source = None
-  banner_path = get_banner_path(banner_name)
-
   if banner_name in BANNER_CACHE:
     photo_source = BANNER_CACHE[banner_name]
-  elif banner_path and os.path.exists(banner_path):
-    photo_source = FSInputFile(banner_path)
+  else:
+    banner_path = get_banner_path(banner_name)
+    if banner_path:
+      photo_source = FSInputFile(banner_path)
 
   if isinstance(event, CallbackQuery):
     try:
@@ -2032,32 +2218,22 @@ async def render_step(
     msg = event.message
     try:
       if photo_source:
-        try:
-          sent_msg = await msg.edit_media(
-              media=InputMediaPhoto(media=photo_source, caption=text, parse_mode="HTML"),
-              reply_markup=reply_markup,
-          )
-          if banner_name not in BANNER_CACHE and hasattr(sent_msg, "photo") and sent_msg.photo:
-            BANNER_CACHE[banner_name] = sent_msg.photo[-1].file_id
-          await state.update_data(bot_msg_id=msg.message_id)
-          return
-        except Exception:
-          try:
-            await msg.delete()
-          except Exception:
-            pass
-      else:
-        try:
-          await msg.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
-          await state.update_data(bot_msg_id=msg.message_id)
-          return
-        except Exception:
-          try:
-            await msg.delete()
-          except Exception:
-            pass
+        sent_msg = await msg.edit_media(
+            media=InputMediaPhoto(media=photo_source, caption=text, parse_mode="HTML"),
+            reply_markup=reply_markup,
+        )
+        if banner_name not in BANNER_CACHE and hasattr(sent_msg, "photo") and sent_msg.photo:
+          BANNER_CACHE[banner_name] = sent_msg.photo[-1].file_id
+        await state.update_data(bot_msg_id=msg.message_id)
+        return
+      await msg.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
+      await state.update_data(bot_msg_id=msg.message_id)
+      return
     except Exception:
-      pass
+      try:
+        await msg.delete()
+      except Exception:
+        pass
 
     try:
       if photo_source:
@@ -2251,7 +2427,7 @@ async def _render_summary_step(event: Message | CallbackQuery, state: FSMContext
       "✨ <b>Сводка заказа:</b>\n\n"
       f"• Услуга: <b>{updated_data.get('service_name')}</b>\n"
       f"{get_order_details_text(updated_data)}"
-      f"💵 <b>К оплате: {_format_amount_with_promo(ctx)}</b>"
+      f"💵 <b>Сумма к оплате: {_format_amount_with_promo(ctx)}</b>"
   )
   keyboard = InlineKeyboardMarkup(
       inline_keyboard=[
@@ -2440,7 +2616,7 @@ async def process_promocode_input(message: Message, state: FSMContext):
       f"• Промокод: <b>{code_upper}</b> (-{discount_pct}%)\n"
       f"• Услуга: <b>{ctx['service_name']}</b>\n"
       f"• Данные заказа / цель: <b>{ctx['target_username']}</b>\n"
-      f"• Текущая сумма заказа: <b>{_format_price(base_amount)}$</b>\n"
+      f"• Сумма к оплате: <b>{_format_price(base_amount)}$</b>\n"
       f"• Статус / шаг: <b>Запросил промокод</b>"
   )
   staff_kb = InlineKeyboardMarkup(
@@ -2551,7 +2727,7 @@ async def cb_promo_approve(callback: CallbackQuery):
           text=(
               f"🎉 <b>Поздравляем! Вы получили скидку -{discount_pct}% на один первый заказ!</b>\n\n"
               f"• Промокод: <b>{promo_code}</b>\n"
-              f"• Сумма: <s>{_format_price(base_amount)}$</s> → <b>{_format_price(discounted_price)}$</b> (-{discount_pct}%)"
+              f"💵 <b>Сумма к оплате: <s>{_format_price(base_amount)}$</s> → {_format_price(discounted_price)}$</b> (-{discount_pct}%)"
           ),
           reply_markup=InlineKeyboardMarkup(
               inline_keyboard=[[InlineKeyboardButton(text="💳 Перейти к оплате", callback_data="back_to_payment_step", style="primary")]]
@@ -2568,7 +2744,7 @@ async def cb_promo_approve(callback: CallbackQuery):
     pass
   await callback.message.reply(
       f"✅ Промокод <b>{promo_code}</b> (-{discount_pct}%) подтверждён для клиента <code>{client_id}</code>. "
-      f"Новая сумма: <b>{_format_price(discounted_price)}$</b>.",
+      f"Сумма к оплате: <b>{_format_price(discounted_price)}$</b>.",
       parse_mode="HTML",
   )
 
@@ -2853,7 +3029,7 @@ async def process_client_thread_reply(message: Message, state: FSMContext):
 
   user_badge = _format_user_badge(client_id, message.from_user.username)
   body_text = (message.caption or message.text or "").strip()
-  summary = _build_client_journey_summary(client_id)
+  summary = await _build_client_journey_summary(client_id)
   header = (
       f"📩 <b>Ответ клиента</b>\n"
       f"• От кого: {user_badge}\n"
@@ -3412,10 +3588,13 @@ async def admin_reply_handler(message: Message, state: FSMContext):
 
 @router.message(Command("clear_cache"))
 async def cmd_clear_cache(message: Message):
+  global _BANNER_FILES_CACHE
   if not is_admin_authorized(message.from_user.id):
     return
   BANNER_CACHE.clear()
-  await message.reply("✅ Кеш баннеров успешно очищен.")
+  _BANNER_FILES_CACHE = None
+  _EXCHANGE_RATE_CACHE.clear()
+  await message.reply("✅ Кеш баннеров и курсов успешно очищен.")
 
 
 @router.message(Command("add"))
@@ -3581,13 +3760,13 @@ async def create_cryptobot_invoice(amount_usd: float, description: str):
       "payload": "order_payment",
   }
   try:
-    async with ClientSession() as session:
-      async with session.post(url, json=payload, headers=headers, timeout=10) as resp:
-        if resp.status == 200:
-          data = await resp.json()
-          if data.get("ok"):
-            res = data["result"]
-            return res["pay_url"], res["invoice_id"]
+    session = await _get_http_session()
+    async with session.post(url, json=payload, headers=headers, timeout=4.0) as resp:
+      if resp.status == 200:
+        data = await resp.json()
+        if data.get("ok"):
+          res = data["result"]
+          return res["pay_url"], res["invoice_id"]
   except Exception as e:
     logger.error(f"Ошибка CryptoBot: {e}")
   return "", None
@@ -3600,14 +3779,14 @@ async def check_cryptobot_invoice_status(invoice_id: int) -> bool:
   headers = {"Crypto-Pay-API-Token": CRYPTO_BOT_TOKEN}
   params = {"invoice_ids": str(invoice_id)}
   try:
-    async with ClientSession() as session:
-      async with session.get(url, params=params, headers=headers, timeout=10) as resp:
-        if resp.status == 200:
-          data = await resp.json()
-          if data.get("ok"):
-            items = data.get("result", {}).get("items", [])
-            if items:
-              return items[0].get("status") == "paid"
+    session = await _get_http_session()
+    async with session.get(url, params=params, headers=headers, timeout=4.0) as resp:
+      if resp.status == 200:
+        data = await resp.json()
+        if data.get("ok"):
+          items = data.get("result", {}).get("items", [])
+          if items:
+            return items[0].get("status") == "paid"
   except Exception as e:
     logger.error(f"Ошибка проверки инвойса: {e}")
   return False
@@ -3660,7 +3839,7 @@ async def scheduled_broadcast(bot: Bot):
           if "special_offer.jpg" in BANNER_CACHE:
             photo = BANNER_CACHE["special_offer.jpg"]
             await bot.send_photo(chat_id=user_id, photo=photo, caption=text, reply_markup=keyboard, parse_mode="HTML")
-          elif banner_path and os.path.exists(banner_path):
+          elif banner_path:
             photo = FSInputFile(banner_path)
             sent = await bot.send_photo(chat_id=user_id, photo=photo, caption=text, reply_markup=keyboard, parse_mode="HTML")
             if sent.photo:
@@ -3700,7 +3879,7 @@ async def delayed_abandoned_cart_reminder(bot: Bot, user_id: int, delay_seconds:
       if "abandoned_cart.jpg" in BANNER_CACHE:
         photo = BANNER_CACHE["abandoned_cart.jpg"]
         await bot.send_photo(chat_id=user_id, photo=photo, caption=reminder_text, reply_markup=keyboard, parse_mode="HTML")
-      elif banner_path and os.path.exists(banner_path):
+      elif banner_path:
         photo = FSInputFile(banner_path)
         sent = await bot.send_photo(
             chat_id=user_id, photo=photo, caption=reminder_text, reply_markup=keyboard, parse_mode="HTML"
@@ -3889,7 +4068,7 @@ async def _send_support_ticket_to_staff(bot: Bot, user, reason_text: str, photo_
     return
   await _activate_send_thread(bot, user.id, kind="support")
   user_badge = _format_user_badge(user.id, user.username)
-  journey_summary = _build_client_journey_summary(user.id)
+  journey_summary = await _build_client_journey_summary(user.id)
   ticket_text = (
       f"📩 <b>Новое обращение в поддержку</b>\n\n"
       f"• От кого: {user_badge}\n"
@@ -4165,7 +4344,7 @@ async def process_submit_special_order(callback: CallbackQuery, state: FSMContex
       has_unpaid_active=True,
   )
   await _activate_send_thread(callback.bot, user.id, kind="special")
-  journey_summary = _build_client_journey_summary(user.id)
+  journey_summary = await _build_client_journey_summary(user.id)
 
   ticket_text = (
       f"🛠 <b>Заявка на особый заказ (Рассчитать стоимость)</b>\n\n"
@@ -4219,16 +4398,19 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
   )
 
   if ctx.get("promo_code") and int(ctx.get("discount_pct") or 0) > 0:
-    promo_line = f"\n🎟 Промокод <b>{ctx['promo_code']}</b> (-{ctx['discount_pct']}%): {_format_amount_with_promo(ctx)}"
+    amount_line = (
+        f"💵 <b>Сумма к оплате: {_format_amount_with_promo(ctx)}</b>\n"
+        f"<i>Промокод <b>{ctx['promo_code']}</b> (-{ctx['discount_pct']}%) применён</i>"
+    )
   else:
-    promo_line = f"\nК оплате: <b>{_format_price(total_price)}$</b>"
+    amount_line = f"💵 <b>Сумма к оплате: {_format_price(total_price)}$</b>"
 
   progress_hdr = format_step_progress(4, 5, "Способ оплаты")
   payment_text = (
       f"{progress_hdr}"
-      "💳 <b>Оплата заказа</b>\n"
-      "Выберите удобный способ оплаты ниже 👇\n"
-      f"{promo_line}"
+      "💳 <b>Оплата заказа</b>\n\n"
+      f"{amount_line}\n\n"
+      "Выберите удобный способ оплаты ниже 👇"
   )
   await render_step(callback, state, "payment.jpg", payment_text, _build_payment_keyboard())
 
@@ -4262,7 +4444,7 @@ async def process_pay_stars(callback: CallbackQuery, state: FSMContext):
 
   title = str(ctx["service_name"])[:32]
   description = (
-      f"Оплата заказа: {ctx['service_name']} ({_format_price(total_price)}$)"
+      f"Сумма к оплате: {stars_amount} ⭐️ ({_format_price(total_price)}$)"
   )[:255]
   invoice_payload = f"stars_order:{user.id}:{uuid.uuid4().hex[:10]}"
 
@@ -4324,7 +4506,7 @@ async def process_stars_successful_payment(message: Message, state: FSMContext):
 
   notify_ids = {uid for uid in (ADMIN_ID, MANAGER_ID) if uid}
   order_kb = _staff_paid_order_keyboard(user.id)
-  summary_card = _build_client_journey_summary(user.id, order_status_override=status_label)
+  summary_card = await _build_client_journey_summary(user.id, order_status_override=status_label)
   for uid in notify_ids:
     try:
       await message.bot.send_message(
@@ -4378,26 +4560,20 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
   local_amount = round(total_price * rate)
 
   progress_hdr = format_step_progress(5, 5, "Перевод по реквизитам")
-  if curr_code == "RUB":
-    text = (
-        f"{progress_hdr}"
-        f"💳 <b>Оплата ({config['name']})</b>\n\n"
-        f"• Итого к оплате: <b>{local_amount:,} {config['symbol']}</b> <i>({_format_amount_with_promo(ctx)})</i>\n\n"
-        f"💡 Сделайте банковский перевод на реквизиты ниже. Перевод необходимо совершить именно в <b>российских рублях (RUB)</b> — этот вариант также действует для оплаты из Беларуси.\n\n"
-        f"<b>Банк:</b> {card['bank']}\n"
-        f"<b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
-        "💡 <i>После перевода нажмите кнопку ниже для отправки чека или квитанции.</i>"
-    )
-  else:
-    text = (
-        f"{progress_hdr}"
-        f"💳 <b>Оплата ({config['name']})</b>\n\n"
-        f"• Итого к оплате: <b>{local_amount:,} {config['symbol']}</b> <i>({_format_amount_with_promo(ctx)})</i>\n\n"
-        f"💡 Просто совершите банковский перевод на эти реквизиты:\n\n"
-        f"<b>Банк:</b> {card['bank']}\n"
-        f"<b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
-        "💡 <i>После перевода нажмите кнопку ниже для отправки чека или квитанции.</i>"
-    )
+  note_line = (
+      "Перевод необходимо совершить именно в <b>российских рублях (RUB)</b> — этот вариант также действует для оплаты из Беларуси."
+      if curr_code == "RUB"
+      else f"Перевод необходимо совершить в валюте <b>{config['name']}</b>."
+  )
+  text = (
+      f"{progress_hdr}"
+      f"💳 <b>Оплата ({config['name']})</b>\n\n"
+      f"💵 <b>Сумма к оплате: {local_amount:,} {config['symbol']}</b>\n\n"
+      f"🏦 <b>Банк:</b> {card['bank']}\n"
+      f"💳 <b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
+      f"💡 {note_line}\n"
+      "<i>После перевода нажмите кнопку ниже для отправки чека или квитанции.</i>"
+  )
   keyboard = InlineKeyboardMarkup(
       inline_keyboard=[
           [InlineKeyboardButton(text="✅ Прикрепить чек", callback_data="ask_for_receipt", style="primary")],
@@ -4420,7 +4596,7 @@ async def process_payment_help_manager(callback: CallbackQuery):
   )
   await _activate_send_thread(callback.bot, user.id, kind="payment")
   user_badge = _format_user_badge(user.id, user.username)
-  journey_summary = _build_client_journey_summary(user.id)
+  journey_summary = await _build_client_journey_summary(user.id)
   help_text = (
       f"🚨 <b>Проблема / запрос помощи с оплатой</b>\n\n"
       f"• Клиент: {user_badge}\n\n"
@@ -4467,7 +4643,7 @@ async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
   text = (
       f"{progress_hdr}"
       f"🤖 <b>CryptoBot</b>\n\n"
-      f"К оплате: <b>{_format_price(total_price)} USDT</b> <i>({_format_amount_with_promo(ctx)})</i>\n\n"
+      f"💵 <b>Сумма к оплате: {_format_price(total_price)} USDT</b>\n\n"
       f"После оплаты нажмите кнопку проверки:"
   )
   await render_step(callback, state, "payment.jpg", text, keyboard)
@@ -4508,7 +4684,7 @@ async def process_cryptobot_check(callback: CallbackQuery, state: FSMContext):
 
   notify_ids = {uid for uid in (ADMIN_ID, MANAGER_ID) if uid}
   order_kb = _staff_paid_order_keyboard(user.id)
-  summary_card = _build_client_journey_summary(user.id, order_status_override="✅ Оплачено через CryptoBot")
+  summary_card = await _build_client_journey_summary(user.id, order_status_override="✅ Оплачено через CryptoBot")
   for uid in notify_ids:
     try:
       await callback.bot.send_message(
@@ -4580,7 +4756,7 @@ async def process_receipt_photo(message: Message, state: FSMContext):
 
   notify_ids = {uid for uid in (ADMIN_ID, MANAGER_ID) if uid}
   order_kb = _staff_paid_order_keyboard(user.id)
-  summary_card = _build_client_journey_summary(user.id, order_status_override="⏳ Ожидает проверки чека")
+  summary_card = await _build_client_journey_summary(user.id, order_status_override="⏳ Ожидает проверки чека")
   for uid in notify_ids:
     try:
       await message.bot.send_photo(
@@ -4632,7 +4808,7 @@ async def process_receipt_document(message: Message, state: FSMContext):
 
   notify_ids = {uid for uid in (ADMIN_ID, MANAGER_ID) if uid}
   order_kb = _staff_paid_order_keyboard(user.id)
-  summary_card = _build_client_journey_summary(user.id, order_status_override="⏳ Ожидает проверки чека")
+  summary_card = await _build_client_journey_summary(user.id, order_status_override="⏳ Ожидает проверки чека")
   for uid in notify_ids:
     try:
       await message.bot.send_document(
@@ -4699,7 +4875,7 @@ async def start_web_server():
 
 
 async def main():
-  global DP_INSTANCE
+  global DP_INSTANCE, _HTTP_SESSION
   await init_db()
   bot = Bot(token=BOT_TOKEN)
   await load_persistent_state(bot=bot)
@@ -4720,15 +4896,18 @@ async def main():
 
   asyncio.create_task(start_web_server())
   asyncio.create_task(scheduled_broadcast(bot))
-  await bot.delete_webhook(drop_pending_updates=True)
 
-  while True:
-    try:
-      logger.info("Запуск поллинга кибер-бота...")
-      await dp.start_polling(bot)
-    except Exception as e:
-      logger.error(f"Ошибка поллинга: {e}. Переподключение через 5 секунд...")
-      await asyncio.sleep(5)
+  try:
+    while True:
+      try:
+        logger.info("Запуск поллинга кибер-бота...")
+        await dp.start_polling(bot)
+      except Exception as e:
+        logger.error(f"Ошибка поллинга: {e}. Переподключение через 1 секунду...")
+        await asyncio.sleep(1)
+  finally:
+    if _HTTP_SESSION and not _HTTP_SESSION.closed:
+      await _HTTP_SESSION.close()
 
 
 if __name__ == "__main__":
