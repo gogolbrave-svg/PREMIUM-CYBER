@@ -64,6 +64,7 @@ _EXCHANGE_RATE_TTL = 300.0
 _BANNER_FILES_CACHE: dict[str, str] | None = None
 BANNED_USERS_CACHE: set[int] = set()
 _DB_WRITE_LOCK = asyncio.Lock()
+_BANNER_PREHEAT_LOCK = asyncio.Lock()
 
 
 async def _get_http_session() -> ClientSession:
@@ -2228,16 +2229,19 @@ def get_reputation_stats():
   return completed, in_progress, new_requests
 
 
-# === ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ ПОИСКА БАННЕРА ===
+# === ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ ПОИСКА И ПРЕДПРОГРЕВА БАННЕРОВ ===
 def _get_banner_map() -> dict[str, str]:
   global _BANNER_FILES_CACHE
   if _BANNER_FILES_CACHE is not None:
     return _BANNER_FILES_CACHE
   mapping: dict[str, str] = {}
   if os.path.exists("banners"):
-    for filename in os.listdir("banners"):
+    for filename in sorted(os.listdir("banners")):
+      filepath = os.path.join("banners", filename)
+      if not os.path.isfile(filepath):
+        continue
       name_without_ext = os.path.splitext(filename)[0]
-      mapping[name_without_ext.lower()] = os.path.join("banners", filename)
+      mapping[name_without_ext.lower()] = filepath
   _BANNER_FILES_CACHE = mapping
   return mapping
 
@@ -2245,6 +2249,103 @@ def _get_banner_map() -> dict[str, str]:
 def get_banner_path(banner_name: str):
   base_name = os.path.splitext(banner_name)[0].lower()
   return _get_banner_map().get(base_name)
+
+
+async def preheat_banners_for_admin(bot: Bot, admin_id: int | None = None, force: bool = False) -> dict:
+  """Прогревает все баннеры через чат администратора и сохраняет их file_id в BANNER_CACHE."""
+  target_admin = int(admin_id or ADMIN_ID or 0)
+  if not target_admin:
+    return {"ok": False, "total": 0, "cached": 0, "failed": [], "reason": "ADMIN_ID не задан"}
+
+  async with _BANNER_PREHEAT_LOCK:
+    if force:
+      BANNER_CACHE.clear()
+      global _BANNER_FILES_CACHE
+      _BANNER_FILES_CACHE = None
+
+    banner_map = _get_banner_map()
+    if not banner_map:
+      return {"ok": True, "total": 0, "cached": 0, "failed": []}
+
+    cached_count = 0
+    failed: list[str] = []
+
+    for base_key, filepath in banner_map.items():
+      ext = os.path.splitext(filepath)[1].lower()
+      cache_keys = {base_key, f"{base_key}{ext}"}
+      if not force and any(k in BANNER_CACHE for k in cache_keys):
+        cached_count += 1
+        continue
+
+      temp_msg = None
+      try:
+        temp_msg = await bot.send_photo(
+            chat_id=target_admin,
+            photo=FSInputFile(filepath),
+            caption=f"🔥 Предпрогрев баннера: <code>{os.path.basename(filepath)}</code>",
+            parse_mode="HTML",
+        )
+        if temp_msg.photo:
+          file_id = temp_msg.photo[-1].file_id
+          for k in cache_keys:
+            BANNER_CACHE[k] = file_id
+          cached_count += 1
+        else:
+          failed.append(os.path.basename(filepath))
+      except Exception as e:
+        logger.warning(f"Не удалось прогреть баннер {filepath}: {e}")
+        failed.append(os.path.basename(filepath))
+      finally:
+        if temp_msg:
+          try:
+            await temp_msg.delete()
+          except Exception:
+            pass
+      await asyncio.sleep(0.05)
+
+    return {
+        "ok": len(failed) == 0,
+        "total": len(banner_map),
+        "cached": cached_count,
+        "failed": failed,
+    }
+
+
+@router.message(Command("preheat_banners"))
+async def cmd_preheat_banners(message: Message):
+  if not is_admin_authorized(message.from_user.id):
+    return
+  force = "force" in (message.text or "").lower()
+  wait_msg = await message.reply("🔥 Запускаю предпрогрев баннеров через админа...")
+  stats = await preheat_banners_for_admin(message.bot, admin_id=message.from_user.id, force=force)
+  if stats.get("total", 0) == 0:
+    await wait_msg.edit_text("ℹ️ В папке <code>banners</code> не найдено файлов для предпрогрева.", parse_mode="HTML")
+    return
+
+  failed_list = stats.get("failed") or []
+  lines = [
+      "✅ <b>Предпрогрев баннеров завершён!</b>",
+      f"• Всего баннеров: <b>{stats['total']}</b>",
+      f"• В кэше (file_id): <b>{stats['cached']}</b>",
+  ]
+  if failed_list:
+    lines.append(f"• Ошибки ({len(failed_list)}): <code>{', '.join(failed_list)}</code>")
+  kb = InlineKeyboardMarkup(
+      inline_keyboard=[[InlineKeyboardButton(text="🔄 Перепрогреть", callback_data="admin_preheat_banners", style="primary")]]
+  )
+  await wait_msg.edit_text("\n".join(lines), reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(F.data == "admin_preheat_banners")
+async def cb_admin_preheat_banners(callback: CallbackQuery):
+  if not is_admin_authorized(callback.from_user.id):
+    return
+  await callback.answer("Прогреваю баннеры...")
+  stats = await preheat_banners_for_admin(callback.bot, admin_id=callback.from_user.id, force=True)
+  await callback.message.reply(
+      f"✅ Баннеры прогреты: <b>{stats['cached']}/{stats['total']}</b>.",
+      parse_mode="HTML",
+  )
 
 
 # === РЕНДЕРИНГ ЭКРАНОВ ===
@@ -4964,6 +5065,8 @@ async def main():
 
   asyncio.create_task(start_web_server())
   asyncio.create_task(scheduled_broadcast(bot))
+  if ADMIN_ID:
+    asyncio.create_task(preheat_banners_for_admin(bot, admin_id=ADMIN_ID))
 
   try:
     while True:
