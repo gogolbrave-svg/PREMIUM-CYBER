@@ -1,7 +1,6 @@
 import asyncio
 import datetime
 import logging
-import math
 import os
 import random
 import re
@@ -20,9 +19,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
-    LabeledPrice,
     Message,
-    PreCheckoutQuery,
 )
 from aiohttp import ClientSession, ClientTimeout, web
 from dotenv import load_dotenv
@@ -41,15 +38,6 @@ ADMIN_ID = int(ADMIN_ID_env) if ADMIN_ID_env and ADMIN_ID_env.isdigit() else 0
 MANAGER_ID_env = os.getenv("MANAGER_ID")
 MANAGER_ID = int(MANAGER_ID_env) if MANAGER_ID_env and MANAGER_ID_env.isdigit() else 0
 
-# Стоимость 1 звезды при выводе с баланса бота в USD (по умолчанию $0.013 за 1 Star)
-STARS_WITHDRAW_RATE_env = os.getenv("STARS_WITHDRAW_USD_PER_STAR", "0.013")
-try:
-  STARS_WITHDRAW_USD_PER_STAR = float(STARS_WITHDRAW_RATE_env.replace(",", "."))
-  if STARS_WITHDRAW_USD_PER_STAR <= 0:
-    STARS_WITHDRAW_USD_PER_STAR = 0.013
-except ValueError:
-  STARS_WITHDRAW_USD_PER_STAR = 0.013
-
 if not BOT_TOKEN:
   raise ValueError("❌ BOT_TOKEN не найден!")
 
@@ -59,8 +47,6 @@ logger = logging.getLogger(__name__)
 PG_POOL = None
 DP_INSTANCE: Dispatcher | None = None
 _HTTP_SESSION: ClientSession | None = None
-_EXCHANGE_RATE_CACHE: dict[str, tuple[float, float]] = {}
-_EXCHANGE_RATE_TTL = 300.0
 _BANNER_FILES_CACHE: dict[str, str] | None = None
 BANNED_USERS_CACHE: set[int] = set()
 _DB_WRITE_LOCK = asyncio.Lock()
@@ -99,14 +85,6 @@ PROMO_CODES: dict[str, int] = {
 
 PENDING_PROMO_REQUESTS: dict[str, dict] = {}
 GRANTED_PROMO_DISCOUNTS: dict[int, dict] = {}
-
-
-def usd_to_stars_for_withdrawal(amount_usd: float | int) -> int:
-  """Переводит сумму заказа в USD в количество звёзд с учётом стоимости вывода."""
-  amt = float(amount_usd)
-  if amt <= 0:
-    return 1
-  return max(1, math.ceil(amt / STARS_WITHDRAW_USD_PER_STAR))
 
 
 def format_step_progress(step: int, total: int, title: str) -> str:
@@ -151,8 +129,8 @@ KNOWN_USERS = {}
 LAST_BROADCAST = {}
 USER_MAPPING = {}
 ABANDONED_CHECKOUTS = {}
-CARD_DETAILS = []
-CARD_POINTERS = {}
+CRYPTO_WALLETS = []
+CRYPTO_POINTERS = {}
 BANNER_CACHE = {}
 PENDING_BILLS = {}
 
@@ -413,11 +391,30 @@ def _register_user_mapping(uid: int, username: str | None):
     USER_MAPPING[uid] = None
 
 
+def _parse_stored_crypto_row(details: str, coin_or_bank: str | None, network_or_country: str | None, frozen_until: str | None):
+  net = (network_or_country or "").strip().upper()
+  coin = (coin_or_bank or "USDT").strip().upper()
+  if net not in {"TON", "TRC20"}:
+    combined = f"{coin_or_bank or ''} {network_or_country or ''}".upper()
+    if "TRC20" in combined or "TRC-20" in combined:
+      net = "TRC20"
+    elif "TON" in combined:
+      net = "TON"
+    else:
+      return None
+  return {
+      "address": details.strip(),
+      "coin": "USDT" if coin != "USDT" else coin,
+      "network": net,
+      "frozen_until": datetime.datetime.fromisoformat(frozen_until) if frozen_until else None,
+  }
+
+
 def _load_sqlite_state_sync():
   local_mapping = {}
   local_known = {}
   local_last_bcast = {}
-  local_cards = []
+  local_wallets = []
   local_bills = {}
   local_granted = {}
   local_promo_reqs = {}
@@ -459,12 +456,9 @@ def _load_sqlite_state_sync():
     for details, bank, country, frozen_until in cursor.execute(
         "SELECT details, bank, country, frozen_until FROM card_details"
     ).fetchall():
-      local_cards.append({
-          "details": details,
-          "bank": bank,
-          "country": country,
-          "frozen_until": datetime.datetime.fromisoformat(frozen_until) if frozen_until else None,
-      })
+      parsed_w = _parse_stored_crypto_row(details, bank, country, frozen_until)
+      if parsed_w:
+        local_wallets.append(parsed_w)
 
     for uid, sname, price, tuser in cursor.execute(
         "SELECT user_id, service_name, total_price, target_username FROM pending_bills"
@@ -515,7 +509,7 @@ def _load_sqlite_state_sync():
       local_mapping,
       local_known,
       local_last_bcast,
-      local_cards,
+      local_wallets,
       local_bills,
       reminders_data,
       local_granted,
@@ -562,14 +556,11 @@ async def load_persistent_state(bot: Bot | None = None):
           KNOWN_USERS[uid] = datetime.datetime.now()
 
       c_rows = await conn.fetch("SELECT details, bank, country, frozen_until FROM card_details")
-      CARD_DETAILS.clear()
+      CRYPTO_WALLETS.clear()
       for r in c_rows:
-        CARD_DETAILS.append({
-            "details": r["details"],
-            "bank": r["bank"],
-            "country": r["country"],
-            "frozen_until": datetime.datetime.fromisoformat(r["frozen_until"]) if r["frozen_until"] else None,
-        })
+        parsed_w = _parse_stored_crypto_row(r["details"], r["bank"], r["country"], r["frozen_until"])
+        if parsed_w:
+          CRYPTO_WALLETS.append(parsed_w)
 
       b_rows = await conn.fetch("SELECT user_id, service_name, total_price, target_username FROM pending_bills")
       PENDING_BILLS.clear()
@@ -618,7 +609,7 @@ async def load_persistent_state(bot: Bot | None = None):
         local_mapping,
         local_known,
         local_last_bcast,
-        local_cards,
+        local_wallets,
         local_bills,
         reminders_data,
         local_granted,
@@ -629,8 +620,8 @@ async def load_persistent_state(bot: Bot | None = None):
     USER_MAPPING.update(local_mapping)
     KNOWN_USERS.update(local_known)
     LAST_BROADCAST.update(local_last_bcast)
-    CARD_DETAILS.clear()
-    CARD_DETAILS.extend(local_cards)
+    CRYPTO_WALLETS.clear()
+    CRYPTO_WALLETS.extend(local_wallets)
     PENDING_BILLS.clear()
     PENDING_BILLS.update(local_bills)
     GRANTED_PROMO_DISCOUNTS.update(local_granted)
@@ -1432,62 +1423,62 @@ def _calculate_discounted_price(base_price: float | int, discount_pct: int) -> f
   return discounted
 
 
-def _add_card_sqlite_sync(details: str, bank: str, country: str):
+def _add_crypto_wallet_sqlite_sync(address: str, coin: str, network: str):
   with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute(
         "INSERT INTO card_details (details, bank, country, frozen_until) VALUES (?, ?, ?, NULL)",
-        (details, bank, country),
+        (address, coin, network),
     )
     conn.commit()
 
 
-async def add_card_db(details: str, bank: str, country: str):
+async def add_crypto_wallet_db(address: str, coin: str, network: str):
   if PG_POOL:
     async with PG_POOL.acquire() as conn:
       await conn.execute(
           "INSERT INTO card_details (details, bank, country, frozen_until) VALUES ($1, $2, $3, NULL)",
-          details,
-          bank,
-          country,
+          address,
+          coin,
+          network,
       )
   else:
     async with _DB_WRITE_LOCK:
-      await _run_db_sync(_add_card_sqlite_sync, details, bank, country)
+      await _run_db_sync(_add_crypto_wallet_sqlite_sync, address, coin, network)
 
 
-def _sync_card_details_sqlite_sync(cards_snapshot: list[dict]):
+def _sync_crypto_wallets_sqlite_sync(wallets_snapshot: list[dict]):
   with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute("DELETE FROM card_details")
-    for c in cards_snapshot:
+    for w in wallets_snapshot:
       conn.execute(
           "INSERT INTO card_details (details, bank, country, frozen_until) VALUES (?, ?, ?, ?)",
           (
-              c["details"],
-              c["bank"],
-              c["country"],
-              c["frozen_until"].isoformat() if c["frozen_until"] else None,
+              w["address"],
+              w["coin"],
+              w["network"],
+              w["frozen_until"].isoformat() if w["frozen_until"] else None,
           ),
       )
     conn.commit()
 
 
-async def sync_card_details_db():
+async def sync_crypto_wallets_db():
   if PG_POOL:
     async with PG_POOL.acquire() as conn:
       async with conn.transaction():
         await conn.execute("DELETE FROM card_details")
-        for c in CARD_DETAILS:
+        for w in CRYPTO_WALLETS:
           await conn.execute(
               "INSERT INTO card_details (details, bank, country, frozen_until) VALUES ($1, $2, $3, $4)",
-              c["details"],
-              c["bank"],
-              c["country"],
-              c["frozen_until"].isoformat() if c["frozen_until"] else None,
+              w["address"],
+              w["coin"],
+              w["network"],
+              w["frozen_until"].isoformat() if w["frozen_until"] else None,
           )
   else:
-    snapshot = list(CARD_DETAILS)
+    snapshot = list(CRYPTO_WALLETS)
     async with _DB_WRITE_LOCK:
-      await _run_db_sync(_sync_card_details_sqlite_sync, snapshot)
+      await _run_db_sync(_sync_crypto_wallets_sqlite_sync, snapshot)
 
 
 # === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
@@ -2014,13 +2005,13 @@ def _parse_bill_input_text(raw_text: str) -> tuple[str, float] | None:
 def _build_catalog_keyboard() -> InlineKeyboardMarkup:
   return InlineKeyboardMarkup(
       inline_keyboard=[
-          [InlineKeyboardButton(text="🔍 Доксинг — 20$", callback_data="srv_Доксинг_20", style="primary")],
-          [InlineKeyboardButton(text="💣 Снос Telegram аккаунта — 40$", callback_data="srv_Снос_Telegram_аккаунта_40", style="danger")],
-          [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 60$", callback_data="srv_DDos-атака_сайта_60", style="danger")],
-          [InlineKeyboardButton(text="📸 Взлом Instagram — 80$", callback_data="srv_Взлом_Instagram_80", style="primary")],
-          [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 100$", callback_data="srv_Взлом_Telegram_аккаунта_100", style="danger")],
-          [InlineKeyboardButton(text="💣 Снос TG канала или бота — 150$", callback_data="srv_Снос_TG_канала_или_бота_150", style="primary")],
-          [InlineKeyboardButton(text="🌐 Снос сайта — 200$", callback_data="srv_Снос_сайта_200", style="danger")],
+          [InlineKeyboardButton(text="🔍 Доксинг — 50$", callback_data="srv_Доксинг_50", style="primary")],
+          [InlineKeyboardButton(text="💣 Снос Telegram аккаунта — 100$", callback_data="srv_Снос_Telegram_аккаунта_100", style="danger")],
+          [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 150$", callback_data="srv_DDos-атака_сайта_150", style="danger")],
+          [InlineKeyboardButton(text="📸 Взлом Instagram — 200$", callback_data="srv_Взлом_Instagram_200", style="primary")],
+          [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 250$", callback_data="srv_Взлом_Telegram_аккаунта_250", style="danger")],
+          [InlineKeyboardButton(text="💣 Снос TG канала или бота — 400$", callback_data="srv_Снос_TG_канала_или_бота_400", style="primary")],
+          [InlineKeyboardButton(text="🌐 Снос сайта — 700$", callback_data="srv_Снос_сайта_700", style="danger")],
           [InlineKeyboardButton(text="🛠 Особый заказ — Рассчитать стоимость", callback_data="srv_special_order", style="primary")],
           [InlineKeyboardButton(text="📖 О услугах", url="https://telegra.ph/Podrobnyj-gajd-po-uslugam-i-oformleniyu-zakaza-11-20-2")],
           [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_home", style="danger")],
@@ -2056,7 +2047,7 @@ async def _get_payment_context(user_id: int, state: FSMContext) -> dict:
 
   service_name = data.get("service_name") or bill.get("service_name") or "Особый заказ"
   target_username = data.get("target_username") or bill.get("target_username") or "По счету менеджера"
-  payment_method = data.get("payment_method") or "card"
+  payment_method = data.get("payment_method") or "crypto"
   return {
       "total_price": final_price,
       "base_price": float(base_price),
@@ -2081,27 +2072,51 @@ def _format_amount_with_promo(ctx: dict) -> str:
   return f"<b>{_format_price(total_price)}$</b>"
 
 
+def has_active_crypto_wallet(network: str) -> bool:
+  """Проверяет, есть ли хотя бы один активный (не зафриженный) криптокошелёк для сети TON или TRC20."""
+  net_upper = network.strip().upper()
+  now = datetime.datetime.now()
+  for w in CRYPTO_WALLETS:
+    if w["network"].upper() == net_upper:
+      if w["frozen_until"] and w["frozen_until"] > now:
+        continue
+      if w["frozen_until"] and w["frozen_until"] <= now:
+        w["frozen_until"] = None
+      return True
+  return False
+
+
+def get_next_crypto_wallet(network: str) -> dict | None:
+  net_upper = network.strip().upper()
+  now = datetime.datetime.now()
+  active = []
+  for w in CRYPTO_WALLETS:
+    if w["network"].upper() == net_upper:
+      if w["frozen_until"] and w["frozen_until"] > now:
+        continue
+      if w["frozen_until"] and w["frozen_until"] <= now:
+        w["frozen_until"] = None
+      active.append(w)
+  if not active:
+    return None
+  if net_upper not in CRYPTO_POINTERS:
+    CRYPTO_POINTERS[net_upper] = 0
+  index = CRYPTO_POINTERS[net_upper] % len(active)
+  chosen = active[index]
+  CRYPTO_POINTERS[net_upper] = (index + 1) % len(active)
+  return chosen
+
+
 def _build_payment_keyboard() -> InlineKeyboardMarkup:
-  rows: list[list[InlineKeyboardButton]] = []
-
-  card_buttons: list[InlineKeyboardButton] = []
-  card_options = [
-      ("RUB", "💳 Рубли (RUB)", "primary"),
-      ("UAH", "💳 Гривны (UAH)", "danger"),
-      ("KZT", "💳 Тенге (KZT)", "primary"),
-      ("BYN", "💳 BYN", "danger"),
+  rows: list[list[InlineKeyboardButton]] = [
+      [InlineKeyboardButton(text="🤖 CryptoBot", callback_data="pay_cryptobot", style="primary")],
   ]
-  for curr_code, label, style in card_options:
-    if has_active_card_for_currency(curr_code):
-      card_buttons.append(InlineKeyboardButton(text=label, callback_data=f"pay_currency_{curr_code}", style=style))
+  if has_active_crypto_wallet("TON"):
+    rows.append([InlineKeyboardButton(text="💎 USDT TON", callback_data="pay_crypto_TON", style="primary")])
+  if has_active_crypto_wallet("TRC20"):
+    rows.append([InlineKeyboardButton(text="💎 USDT TRC20", callback_data="pay_crypto_TRC20", style="primary")])
 
-  for i in range(0, len(card_buttons), 2):
-    rows.append(card_buttons[i : i + 2])
-
-  rows.append([InlineKeyboardButton(text="⭐️ Оплата звёздами", callback_data="pay_stars", style="primary")])
-  rows.append([InlineKeyboardButton(text="🤖 CryptoBot", callback_data="pay_cryptobot", style="primary")])
   rows.append([InlineKeyboardButton(text="🎟 Промокод", callback_data="enter_promocode", style="primary")])
-  rows.append([InlineKeyboardButton(text="💬 Нужна помощь", callback_data="payment_help_manager", style="primary")])
   rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_from_payment", style="danger")])
 
   return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -2134,86 +2149,6 @@ async def track_user(user):
     clean_username = user.username.lstrip("@") if user.username else None
     _register_user_mapping(user.id, clean_username)
     asyncio.create_task(save_user_to_db(user))
-
-
-# === ВАЛЮТЫ ДЛЯ ОПЛАТЫ КАРТОЙ / БАНКОВСКИМ ПЕРЕВОДОМ ===
-CURRENCY_CONFIG = {
-    "RUB": {"country": "Россия", "name": "Рубли (RUB)", "symbol": "₽"},
-    "BYN": {"country": "Беларусь", "name": "BYN", "symbol": "BYN"},
-    "UAH": {"country": "Украина", "name": "Гривны (UAH)", "symbol": "грн."},
-    "KZT": {"country": "Казахстан", "name": "Тенге (KZT)", "symbol": "₸"},
-}
-
-
-def has_active_card_for_currency(curr_code: str) -> bool:
-  """Проверяет, есть ли хотя бы одна активная (не зафриженная) карта под данную валюту/страну."""
-  config = CURRENCY_CONFIG.get(curr_code)
-  if not config:
-    return False
-  country = config["country"]
-  now = datetime.datetime.now()
-  for card in CARD_DETAILS:
-    if card["country"].lower() == country.lower():
-      if card["frozen_until"] and card["frozen_until"] > now:
-        continue
-      if card["frozen_until"] and card["frozen_until"] <= now:
-        card["frozen_until"] = None
-      return True
-  return False
-
-
-def get_next_card(country: str):
-  now = datetime.datetime.now()
-  active = []
-  for card in CARD_DETAILS:
-    if card["country"].lower() == country.lower():
-      if card["frozen_until"] and card["frozen_until"] > now:
-        continue
-      if card["frozen_until"] and card["frozen_until"] <= now:
-        card["frozen_until"] = None
-      active.append(card)
-  if not active:
-    return None
-  if country not in CARD_POINTERS:
-    CARD_POINTERS[country] = 0
-  index = CARD_POINTERS[country] % len(active)
-  chosen_card = active[index]
-  CARD_POINTERS[country] = (index + 1) % len(active)
-  return chosen_card
-
-
-async def get_exchange_rate(target_currency: str) -> float:
-  now_ts = time.monotonic()
-  cached = _EXCHANGE_RATE_CACHE.get(target_currency)
-  if cached and (now_ts - cached[1]) < _EXCHANGE_RATE_TTL:
-    return cached[0]
-
-  fallback_rates = {
-      "RUB": 95.0,
-      "BYN": 3.3,
-      "KZT": 480.0,
-      "UAH": 41.5,
-  }
-  url = "https://open.er-api.com/v6/latest/USD"
-  try:
-    session = await _get_http_session()
-    async with session.get(url) as response:
-      if response.status == 200:
-        data = await response.json()
-        rates = data.get("rates", {})
-        for code, val in rates.items():
-          if isinstance(val, (int, float)):
-            _EXCHANGE_RATE_CACHE[code] = (float(val), now_ts)
-        if target_currency in rates:
-          rate_val = float(rates[target_currency])
-          _EXCHANGE_RATE_CACHE[target_currency] = (rate_val, now_ts)
-          return rate_val
-  except Exception as e:
-    logger.warning(f"Не удалось получить курс для {target_currency}: {e}")
-
-  rate_val = fallback_rates.get(target_currency, 1.0)
-  _EXCHANGE_RATE_CACHE[target_currency] = (rate_val, now_ts)
-  return rate_val
 
 
 # === ГАРАНТИЯ И ПОКАЗАТЕЛИ ===
@@ -3758,8 +3693,19 @@ async def cmd_clear_cache(message: Message):
     return
   BANNER_CACHE.clear()
   _BANNER_FILES_CACHE = None
-  _EXCHANGE_RATE_CACHE.clear()
-  await message.reply("✅ Кеш баннеров и курсов успешно очищен.")
+  await message.reply("✅ Кеш баннеров успешно очищен.")
+
+
+def _parse_crypto_add_args(raw_args: str) -> tuple[str, str, str] | None:
+  parts = raw_args.strip().split()
+  if len(parts) < 3:
+    return None
+  network = parts[-1].strip().upper()
+  coin = parts[-2].strip().upper()
+  address = " ".join(parts[:-2]).strip()
+  if not address or coin != "USDT" or network not in {"TON", "TRC20"}:
+    return None
+  return address, coin, network
 
 
 @router.message(Command("add"))
@@ -3770,28 +3716,31 @@ async def cmd_add_requisites(message: Message):
   if len(args) < 2:
     await message.reply(
         "❌ Использование:\n"
-        "• Карта/СБП: `/add +79990001122 ОзонБанк Россия`",
+        "• Крипта: `/add <кошелёк> USDT TON` или `/add <кошелёк> USDT TRC20`\n"
+        "Пример: `/add UQDwk7PZoWr0zHv-BItBEGxnq4uyj81z6BlIw74heDgF-Shd USDT TON`",
         parse_mode="Markdown",
     )
     return
 
-  parts = args[1].strip().split()
-  if len(parts) < 3:
-    await message.reply("❌ Неверный формат. Пример: `/add +79990001122 ОзонБанк Россия`", parse_mode="Markdown")
+  parsed = _parse_crypto_add_args(args[1])
+  if not parsed:
+    await message.reply(
+        "❌ Неверный формат. Пример:\n"
+        "`/add UQDwk7PZoWr0zHv-BItBEGxnq4uyj81z6BlIw74heDgF-Shd USDT TON`",
+        parse_mode="Markdown",
+    )
     return
 
-  country = parts[-1]
-  bank = parts[-2]
-  details = " ".join(parts[:-2])
-  CARD_DETAILS.append({
-      "details": details,
-      "bank": bank,
-      "country": country,
+  address, coin, network = parsed
+  CRYPTO_WALLETS.append({
+      "address": address,
+      "coin": coin,
+      "network": network,
       "frozen_until": None,
   })
-  asyncio.create_task(add_card_db(details, bank, country))
+  asyncio.create_task(add_crypto_wallet_db(address, coin, network))
   await message.reply(
-      f"✅ Реквизиты добавлены!\n🌍 {country} | 🏦 {bank}\n<code>{details}</code>",
+      f"✅ Криптореквизиты добавлены!\n🪙 Монета: <b>{coin}</b> | 🌐 Сеть: <b>{network}</b>\n<code>{address}</code>",
       parse_mode="HTML",
   )
 
@@ -3800,27 +3749,25 @@ async def cmd_add_requisites(message: Message):
 async def cmd_delete_requisites(message: Message):
   if not is_admin_authorized(message.from_user.id):
     return
-  global CARD_DETAILS
+  global CRYPTO_WALLETS
   args = message.text.split(maxsplit=1)
   if len(args) < 2:
-    await message.reply("❌ Использование: `/delete <реквизиты> <банк> <страна>`", parse_mode="Markdown")
+    await message.reply("❌ Использование: `/delete <кошелёк> USDT TON`", parse_mode="Markdown")
     return
-  parts = args[1].strip().split()
-  if len(parts) < 3:
-    await message.reply("❌ Неверный формат.", parse_mode="Markdown")
+  parsed = _parse_crypto_add_args(args[1])
+  if not parsed:
+    await message.reply("❌ Неверный формат. Пример: `/delete <кошелёк> USDT TON`", parse_mode="Markdown")
     return
 
-  country = parts[-1]
-  bank = parts[-2]
-  details = " ".join(parts[:-2])
-  initial_card_len = len(CARD_DETAILS)
-  CARD_DETAILS = [
-      c
-      for c in CARD_DETAILS
-      if not (c["details"] == details and c["bank"] == bank and c["country"].lower() == country.lower())
+  address, coin, network = parsed
+  initial_len = len(CRYPTO_WALLETS)
+  CRYPTO_WALLETS = [
+      w
+      for w in CRYPTO_WALLETS
+      if not (w["address"] == address and w["coin"].upper() == coin and w["network"].upper() == network)
   ]
-  if len(CARD_DETAILS) < initial_card_len:
-    asyncio.create_task(sync_card_details_db())
+  if len(CRYPTO_WALLETS) < initial_len:
+    asyncio.create_task(sync_crypto_wallets_db())
     await message.reply("✅ Удалено.")
   else:
     await message.reply("❌ Не найдено.")
@@ -3832,25 +3779,23 @@ async def cmd_freeze_requisites(message: Message):
     return
   args = message.text.split(maxsplit=1)
   if len(args) < 2:
-    await message.reply("❌ Использование: `/freeze <реквизиты> <банк> <страна>`", parse_mode="Markdown")
+    await message.reply("❌ Использование: `/freeze <кошелёк> USDT TON`", parse_mode="Markdown")
     return
-  parts = args[1].strip().split()
-  if len(parts) < 3:
-    await message.reply("❌ Неверный формат.", parse_mode="Markdown")
+  parsed = _parse_crypto_add_args(args[1])
+  if not parsed:
+    await message.reply("❌ Неверный формат. Пример: `/freeze <кошелёк> USDT TON`", parse_mode="Markdown")
     return
 
   until_dt = datetime.datetime.now() + datetime.timedelta(hours=24)
-  country = parts[-1]
-  bank = parts[-2]
-  details = " ".join(parts[:-2])
-  found_card = False
-  for card in CARD_DETAILS:
-    if card["details"] == details and card["bank"] == bank and card["country"].lower() == country.lower():
-      card["frozen_until"] = until_dt
-      found_card = True
+  address, coin, network = parsed
+  found_wallet = False
+  for w in CRYPTO_WALLETS:
+    if w["address"] == address and w["coin"].upper() == coin and w["network"].upper() == network:
+      w["frozen_until"] = until_dt
+      found_wallet = True
       break
-  if found_card:
-    asyncio.create_task(sync_card_details_db())
+  if found_wallet:
+    asyncio.create_task(sync_crypto_wallets_db())
     await message.reply("✅ Зафрижено на 24 часа.")
   else:
     await message.reply("❌ Не найдено.")
@@ -3862,50 +3807,49 @@ async def cmd_list_requisites(message: Message):
     return
 
   now = datetime.datetime.now()
-  cards_changed = False
+  wallets_changed = False
 
-  active_cards = []
-  frozen_cards = []
-  for card in CARD_DETAILS:
-    frozen_until = card.get("frozen_until")
+  active_wallets = []
+  frozen_wallets = []
+  for w in CRYPTO_WALLETS:
+    frozen_until = w.get("frozen_until")
     if frozen_until and frozen_until > now:
-      frozen_cards.append((card, frozen_until))
+      frozen_wallets.append((w, frozen_until))
     else:
       if frozen_until is not None:
-        card["frozen_until"] = None
-        cards_changed = True
-      active_cards.append(card)
+        w["frozen_until"] = None
+        wallets_changed = True
+      active_wallets.append(w)
 
-  if cards_changed:
-    asyncio.create_task(sync_card_details_db())
+  if wallets_changed:
+    asyncio.create_task(sync_crypto_wallets_db())
 
   users_in_db_count, bans_count = await get_users_and_bans_counts()
 
   lines = [
-      "📋 <b>Реестр реквизитов</b>",
-      f"• Активных карт/СБП: <b>{len(active_cards)}</b> | Заморожено: <b>{len(frozen_cards)}</b>",
+      "📋 <b>Реестр криптореквизитов</b>",
+      f"• Активных кошельков: <b>{len(active_wallets)}</b> | Заморожено: <b>{len(frozen_wallets)}</b>",
       f"• Пользователей в базе: <b>{users_in_db_count}</b> (банов: <b>{bans_count}</b>)\n",
       "━━━━━━━━━━━━━━━━━━━━",
-      "💳 <b>Актуальные карты / СБП / номера:</b>",
+      "💎 <b>Актуальные кошельки (USDT TON / TRC20):</b>",
   ]
-  if active_cards:
-    for idx, c in enumerate(active_cards, start=1):
-      lines.append(f"  {idx}. 🌍 <b>{c['country']}</b> · 🏦 <b>{c['bank']}</b>\n      └ <code>{c['details']}</code>")
+  if active_wallets:
+    for idx, w in enumerate(active_wallets, start=1):
+      lines.append(f"  {idx}. 🪙 <b>{w['coin']}</b> · 🌐 <b>{w['network']}</b>\n      └ <code>{w['address']}</code>")
   else:
     lines.append("  <i>Нет активных реквизитов.</i>")
 
   lines.append("\n━━━━━━━━━━━━━━━━━━━━")
   lines.append("❄️ <b>Зафриженные на 24 часа:</b>")
-  if not frozen_cards:
+  if not frozen_wallets:
     lines.append("  <i>Нет зафриженных реквизитов.</i>")
   else:
-    lines.append("  💳 <i>Карты / СБП / номера:</i>")
-    for idx, (c, until_dt) in enumerate(frozen_cards, start=1):
+    for idx, (w, until_dt) in enumerate(frozen_wallets, start=1):
       rem = until_dt - now
       rem_hours = max(1, int(rem.total_seconds() // 3600))
       rem_mins = int((rem.total_seconds() % 3600) // 60)
       lines.append(
-          f"    {idx}. 🌍 <b>{c['country']}</b> · 🏦 <b>{c['bank']}</b> — <code>{c['details']}</code>\n"
+          f"    {idx}. 🪙 <b>{w['coin']}</b> · 🌐 <b>{w['network']}</b> — <code>{w['address']}</code>\n"
           f"        └ до {until_dt.strftime('%d.%m %H:%M')} (ост. {rem_hours}ч {rem_mins}м)"
       )
 
@@ -4581,135 +4525,19 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
   await render_step(callback, state, "payment.jpg", payment_text, _build_payment_keyboard())
 
 
-@router.callback_query(F.data == "pay_stars")
-async def process_pay_stars(callback: CallbackQuery, state: FSMContext):
-  """Оплата любого заказа или счёта звёздами Telegram (XTR) без ограничений по сумме."""
-  user = callback.from_user
-  ctx = await _get_payment_context(user.id, state)
-  total_price = float(ctx["total_price"])
-  if total_price <= 0:
-    await callback.answer("❌ Сумма заказа не определена.", show_alert=True)
+@router.callback_query(F.data.startswith("pay_crypto_"))
+async def process_pay_crypto_network(callback: CallbackQuery, state: FSMContext):
+  network = callback.data.removeprefix("pay_crypto_").strip().upper()
+  if network not in {"TON", "TRC20"}:
     return
 
-  stars_amount = usd_to_stars_for_withdrawal(total_price)
-  await state.update_data(payment_method="stars")
-  await track_client_step(
-      callback.bot,
-      user,
-      "payment_method_selected",
-      service_name=ctx["service_name"],
-      price=total_price,
-      target=ctx["target_username"],
-      has_unpaid_active=True,
-  )
-
-  try:
-    await callback.answer()
-  except Exception:
-    pass
-
-  title = str(ctx["service_name"])[:32]
-  description = (
-      f"Сумма к оплате: {stars_amount} ⭐️ ({_format_price(total_price)}$)"
-  )[:255]
-  invoice_payload = f"stars_order:{user.id}:{uuid.uuid4().hex[:10]}"
-
-  try:
-    await callback.bot.send_invoice(
-        chat_id=user.id,
-        title=title,
-        description=description,
-        payload=invoice_payload,
-        currency="XTR",
-        prices=[LabeledPrice(label=f"{stars_amount} ⭐️", amount=stars_amount)],
-    )
-  except Exception as e:
-    logger.error(f"Ошибка выставления счёта в звёздах пользователю {user.id}: {e}")
-    await callback.bot.send_message(
-        chat_id=user.id,
-        text="❌ Не удалось сформировать счёт в звёздах. Попробуйте позже или выберите другой способ оплаты.",
-    )
-
-
-@router.pre_checkout_query()
-async def process_stars_pre_checkout(pre_checkout_query: PreCheckoutQuery):
-  if pre_checkout_query.invoice_payload.startswith("stars_order:"):
-    await pre_checkout_query.answer(ok=True)
-  else:
-    await pre_checkout_query.answer(ok=False, error_message="Некорректный платёж.")
-
-
-@router.message(F.successful_payment)
-async def process_stars_successful_payment(message: Message, state: FSMContext):
-  sp = message.successful_payment
-  if not sp or not sp.invoice_payload.startswith("stars_order:"):
-    return
-
-  user = message.from_user
-  await track_user(user)
-  task = ABANDONED_CHECKOUTS.pop(user.id, None)
-  if task:
-    task.cancel()
-  asyncio.create_task(delete_abandoned_reminder_db(user.id))
-
-  ctx = await _get_payment_context(user.id, state)
-  service_name = ctx["service_name"]
-  total_price = ctx["total_price"]
-  target_username = ctx["target_username"]
-  target_info = f"Цель: {target_username} | Звёзд: {sp.total_amount} ⭐️"
-  status_label = "✅ Оплачено звёздами (XTR)"
-
-  await add_order_to_db(user.id, service_name, total_price, status_label, target_info)
-  await _consume_promo_discount_after_payment(user.id)
-  PENDING_BILLS.pop(user.id, None)
-  asyncio.create_task(delete_pending_bill_db(user.id))
-  await _activate_send_thread(message.bot, user.id, kind="order")
-
-  journey = CLIENT_JOURNEY.get(user.id)
-  if journey is not None:
-    journey["has_unpaid_active"] = False
-    journey["order_status"] = status_label
-
-  notify_ids = {uid for uid in (ADMIN_ID, MANAGER_ID) if uid}
-  order_kb = _staff_paid_order_keyboard(user.id)
-  summary_card = await _build_client_journey_summary(user.id, order_status_override=status_label)
-  for uid in notify_ids:
-    try:
-      await message.bot.send_message(
-          chat_id=uid,
-          text=(
-              f"⭐️ <b>Успешная оплата звёздами (XTR)</b>\n"
-              f"• Списано звёзд: <b>{sp.total_amount} ⭐️</b> (эквивалент вывода: <b>{_format_price(total_price)}$</b>)\n\n"
-              f"{summary_card}\n\n"
-              f"{_staff_commands_cheat_sheet()}"
-          ),
-          reply_markup=order_kb,
-          parse_mode="HTML",
-      )
-    except Exception:
-      pass
-
-  text = "✅ <b>Оплата звёздами подтверждена!</b>\n\nВаша заявка принята в работу."
-  keyboard = InlineKeyboardMarkup(
-      inline_keyboard=[[InlineKeyboardButton(text="🏠 На главную", callback_data="back_home", style="primary")]]
-  )
-  await render_step(message, state, "main.jpg", text, keyboard)
-  await state.clear()
-
-
-@router.callback_query(F.data.startswith("pay_currency_"))
-async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
-  await state.update_data(payment_method="card")
-  curr_code = callback.data.split("_")[2]
-  config = CURRENCY_CONFIG.get(curr_code, {"country": "Россия", "name": "Рубли", "symbol": "₽"})
-  country = config["country"]
-
-  card = get_next_card(country)
-  if not card:
+  wallet = get_next_crypto_wallet(network)
+  if not wallet:
     await callback.answer("Данный способ оплаты сейчас недоступен.", show_alert=True)
     await process_go_to_payment(callback, state)
     return
 
+  await state.update_data(payment_method=f"crypto_{network}")
   ctx = await _get_payment_context(callback.from_user.id, state)
   total_price = ctx["total_price"]
   await track_client_step(
@@ -4720,30 +4548,20 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
       price=total_price,
       target=ctx["target_username"],
       has_unpaid_active=True,
-      country=country,
+      country=network,
   )
-  rate = await get_exchange_rate(curr_code)
-  local_amount = round(total_price * rate)
 
-  progress_hdr = format_step_progress(5, 5, "Перевод по реквизитам")
-  if curr_code == "RUB":
-    text = (
-        f"{progress_hdr}"
-        f"💵 <b>Сумма к оплате: {local_amount:,} {config['symbol']}</b>\n\n"
-        f" <b>Банк:</b> {card['bank']}\n"
-        f" <b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
-        "<i>После перевода нажмите кнопку ниже для отправки квитанции.</i>"
-    )
-  else:
-    note_line = f"Перевод необходимо совершить в валюте <b>{config['name']}</b>."
-    text = (
-        f"{progress_hdr}"
-        f"💵 <b>Сумма к оплате: {local_amount:,} {config['symbol']}</b>\n\n"
-        f" <b>Банк:</b> {card['bank']}\n"
-        f" <b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
-        f"💡 {note_line}\n\n"
-        "<i>После перевода нажмите кнопку ниже для отправки квитанции.</i>"
-    )
+  usdt_amount_str = f"{_format_price(total_price)} USDT"
+  progress_hdr = format_step_progress(5, 5, f"Оплата в крипте ({network})")
+  text = (
+      f"{progress_hdr}"
+      f"💎 <b>ОПЛАТА В КРИПТЕ ({network})</b>\n\n"
+      f"💵 <b>Сумма к оплате: {usdt_amount_str}</b>\n\n"
+      f"<b>Монета:</b> {wallet['coin']}\n"
+      f"<b>Сеть:</b> {wallet['network']}\n"
+      f"<b>Реквизиты:</b> <code>{wallet['address']}</code>\n\n"
+      "<i>После перевода нажмите кнопку ниже для отправки квитанции.</i>"
+  )
   keyboard = InlineKeyboardMarkup(
       inline_keyboard=[
           [InlineKeyboardButton(text="✅ Прикрепить чек", callback_data="ask_for_receipt", style="primary")],
@@ -4751,35 +4569,6 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
       ]
   )
   await render_step(callback, state, "money.jpg", text, keyboard)
-
-
-@router.callback_query(F.data == "payment_help_manager")
-async def process_payment_help_manager(callback: CallbackQuery):
-  user = callback.from_user
-  await track_client_step(
-      callback.bot,
-      user,
-      (CLIENT_JOURNEY.get(user.id) or {}).get("step") or "payment_menu",
-      problem_kind="payment",
-      problem_query="Проблема / запрос помощи с оплатой",
-      has_unpaid_active=True,
-  )
-  await _activate_send_thread(callback.bot, user.id, kind="payment")
-  user_badge = _format_user_badge(user.id, user.username)
-  journey_summary = await _build_client_journey_summary(user.id)
-  help_text = (
-      f"🚨 <b>Проблема / запрос помощи с оплатой</b>\n\n"
-      f"• Клиент: {user_badge}\n\n"
-      f"{journey_summary}\n\n"
-      f"{_staff_commands_cheat_sheet()}"
-  )
-  kb = _staff_payment_help_keyboard(user.id)
-  for uid in _get_staff_notify_ids():
-    try:
-      await callback.bot.send_message(chat_id=uid, text=help_text, reply_markup=kb, parse_mode="HTML")
-    except Exception:
-      pass
-  await callback.answer("✅ Менеджер уведомлен, скоро свяжется с вами.", show_alert=True)
 
 
 @router.callback_query(F.data == "pay_cryptobot")
@@ -5077,7 +4866,6 @@ async def main():
             allowed_updates=[
                 "message",
                 "callback_query",
-                "pre_checkout_query",
             ],
         )
       except Exception as e:
