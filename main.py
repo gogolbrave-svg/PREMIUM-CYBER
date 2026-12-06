@@ -1,13 +1,10 @@
 import asyncio
 import datetime
 import logging
-import math
 import os
 import random
 import re
 import sqlite3
-import time
-import uuid
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
@@ -20,9 +17,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
-    LabeledPrice,
     Message,
-    PreCheckoutQuery,
 )
 from aiohttp import ClientSession, ClientTimeout, web
 from dotenv import load_dotenv
@@ -41,15 +36,6 @@ ADMIN_ID = int(ADMIN_ID_env) if ADMIN_ID_env and ADMIN_ID_env.isdigit() else 0
 MANAGER_ID_env = os.getenv("MANAGER_ID")
 MANAGER_ID = int(MANAGER_ID_env) if MANAGER_ID_env and MANAGER_ID_env.isdigit() else 0
 
-# Стоимость 1 звезды при выводе с баланса бота в USD (по умолчанию $0.013 за 1 Star)
-STARS_WITHDRAW_RATE_env = os.getenv("STARS_WITHDRAW_USD_PER_STAR", "0.013")
-try:
-  STARS_WITHDRAW_USD_PER_STAR = float(STARS_WITHDRAW_RATE_env.replace(",", "."))
-  if STARS_WITHDRAW_USD_PER_STAR <= 0:
-    STARS_WITHDRAW_USD_PER_STAR = 0.013
-except ValueError:
-  STARS_WITHDRAW_USD_PER_STAR = 0.013
-
 if not BOT_TOKEN:
   raise ValueError("❌ BOT_TOKEN не найден!")
 
@@ -59,8 +45,6 @@ logger = logging.getLogger(__name__)
 PG_POOL = None
 DP_INSTANCE: Dispatcher | None = None
 _HTTP_SESSION: ClientSession | None = None
-_EXCHANGE_RATE_CACHE: dict[str, tuple[float, float]] = {}
-_EXCHANGE_RATE_TTL = 300.0
 _BANNER_FILES_CACHE: dict[str, str] | None = None
 BANNED_USERS_CACHE: set[int] = set()
 _DB_WRITE_LOCK = asyncio.Lock()
@@ -77,36 +61,6 @@ async def _get_http_session() -> ClientSession:
 
 async def _run_db_sync(func, *args, **kwargs):
   return await asyncio.to_thread(func, *args, **kwargs)
-
-
-PROMO_CODES: dict[str, int] = {
-    "BLOODYEAR": 30,
-    "ARENA10": 10,
-    "ARENA15": 15,
-    "ARENA20": 20,
-    "ARENA25": 25,
-    "ARENA30": 30,
-    "ARENA40": 40,
-    "ARENA50": 50,
-    "FIRST10": 10,
-    "FIRST15": 15,
-    "FIRST20": 20,
-    "FIRST25": 25,
-    "FIRST30": 30,
-    "FIRST50": 50,
-    "START": 20,
-}
-
-PENDING_PROMO_REQUESTS: dict[str, dict] = {}
-GRANTED_PROMO_DISCOUNTS: dict[int, dict] = {}
-
-
-def usd_to_stars_for_withdrawal(amount_usd: float | int) -> int:
-  """Переводит сумму заказа в USD в количество звёзд с учётом стоимости вывода."""
-  amt = float(amount_usd)
-  if amt <= 0:
-    return 1
-  return max(1, math.ceil(amt / STARS_WITHDRAW_USD_PER_STAR))
 
 
 def format_step_progress(step: int, total: int, title: str) -> str:
@@ -127,7 +81,6 @@ class OrderForm(StatesGroup):
   target_username = State()
   special_link = State()
   special_confirm = State()
-  promocode = State()
   receipt = State()
 
 
@@ -151,8 +104,8 @@ KNOWN_USERS = {}
 LAST_BROADCAST = {}
 USER_MAPPING = {}
 ABANDONED_CHECKOUTS = {}
-CARD_DETAILS = []
-CARD_POINTERS = {}
+CRYPTO_WALLETS = []
+CRYPTO_POINTERS = {}
 BANNER_CACHE = {}
 PENDING_BILLS = {}
 
@@ -253,41 +206,6 @@ def _init_sqlite_db():
           )
       """
     )
-    cursor.execute(
-        """
-          CREATE TABLE IF NOT EXISTS promo_granted (
-              user_id BIGINT PRIMARY KEY,
-              promo_code TEXT,
-              discount_pct INTEGER,
-              granted_at TEXT
-          )
-      """
-    )
-    cursor.execute(
-        """
-          CREATE TABLE IF NOT EXISTS promo_redemptions (
-              user_id BIGINT PRIMARY KEY,
-              promo_code TEXT,
-              discount_pct INTEGER,
-              redeemed_at TEXT
-          )
-      """
-    )
-    cursor.execute(
-        """
-          CREATE TABLE IF NOT EXISTS promo_requests (
-              request_id TEXT PRIMARY KEY,
-              user_id BIGINT,
-              promo_code TEXT,
-              discount_pct INTEGER,
-              base_amount REAL,
-              service_name TEXT,
-              target_info TEXT,
-              status TEXT,
-              created_at TEXT
-          )
-      """
-    )
     conn.commit()
 
 
@@ -362,41 +280,6 @@ async def init_db():
               )
           """
         )
-        await conn.execute(
-            """
-              CREATE TABLE IF NOT EXISTS promo_granted (
-                  user_id BIGINT PRIMARY KEY,
-                  promo_code TEXT,
-                  discount_pct INTEGER,
-                  granted_at TEXT
-              )
-          """
-        )
-        await conn.execute(
-            """
-              CREATE TABLE IF NOT EXISTS promo_redemptions (
-                  user_id BIGINT PRIMARY KEY,
-                  promo_code TEXT,
-                  discount_pct INTEGER,
-                  redeemed_at TEXT
-              )
-          """
-        )
-        await conn.execute(
-            """
-              CREATE TABLE IF NOT EXISTS promo_requests (
-                  request_id TEXT PRIMARY KEY,
-                  user_id BIGINT,
-                  promo_code TEXT,
-                  discount_pct INTEGER,
-                  base_amount DOUBLE PRECISION,
-                  service_name TEXT,
-                  target_info TEXT,
-                  status TEXT,
-                  created_at TEXT
-              )
-          """
-        )
       logger.info("✅ PostgreSQL подключена и таблицы инициализированы.")
     except Exception as e:
       logger.error(f"❌ Ошибка подключения к PostgreSQL, используется SQLite: {e}")
@@ -413,14 +296,31 @@ def _register_user_mapping(uid: int, username: str | None):
     USER_MAPPING[uid] = None
 
 
+def _parse_stored_crypto_row(details: str, coin_or_bank: str | None, network_or_country: str | None, frozen_until: str | None):
+  net = (network_or_country or "").strip().upper()
+  coin = (coin_or_bank or "USDT").strip().upper()
+  if net not in {"TON", "TRC20"}:
+    combined = f"{coin_or_bank or ''} {network_or_country or ''}".upper()
+    if "TRC20" in combined or "TRC-20" in combined:
+      net = "TRC20"
+    elif "TON" in combined:
+      net = "TON"
+    else:
+      return None
+  return {
+      "address": details.strip(),
+      "coin": "USDT" if coin != "USDT" else coin,
+      "network": net,
+      "frozen_until": datetime.datetime.fromisoformat(frozen_until) if frozen_until else None,
+  }
+
+
 def _load_sqlite_state_sync():
   local_mapping = {}
   local_known = {}
   local_last_bcast = {}
-  local_cards = []
+  local_wallets = []
   local_bills = {}
-  local_granted = {}
-  local_promo_reqs = {}
   local_banned = set()
 
   with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
@@ -459,12 +359,9 @@ def _load_sqlite_state_sync():
     for details, bank, country, frozen_until in cursor.execute(
         "SELECT details, bank, country, frozen_until FROM card_details"
     ).fetchall():
-      local_cards.append({
-          "details": details,
-          "bank": bank,
-          "country": country,
-          "frozen_until": datetime.datetime.fromisoformat(frozen_until) if frozen_until else None,
-      })
+      parsed_w = _parse_stored_crypto_row(details, bank, country, frozen_until)
+      if parsed_w:
+        local_wallets.append(parsed_w)
 
     for uid, sname, price, tuser in cursor.execute(
         "SELECT user_id, service_name, total_price, target_username FROM pending_bills"
@@ -481,45 +378,13 @@ def _load_sqlite_state_sync():
         for r in cursor.execute("SELECT user_id, remind_at FROM abandoned_reminders").fetchall()
     ]
 
-    for uid, pcode, dpct, gat in cursor.execute(
-        "SELECT user_id, promo_code, discount_pct, granted_at FROM promo_granted"
-    ).fetchall():
-      uid_int = int(uid)
-      local_granted[uid_int] = {
-          "user_id": uid_int,
-          "promo_code": pcode,
-          "discount_pct": int(dpct),
-          "granted_at": gat,
-      }
-
-    for row in cursor.execute(
-        """
-          SELECT request_id, user_id, promo_code, discount_pct, base_amount,
-                 service_name, target_info, status, created_at
-          FROM promo_requests WHERE status = 'pending'
-      """
-    ).fetchall():
-      local_promo_reqs[row[0]] = {
-          "request_id": row[0],
-          "user_id": int(row[1]),
-          "promo_code": row[2],
-          "discount_pct": int(row[3]),
-          "base_amount": float(row[4]),
-          "service_name": row[5],
-          "target_info": row[6],
-          "status": row[7],
-          "created_at": row[8],
-      }
-
   return (
       local_mapping,
       local_known,
       local_last_bcast,
-      local_cards,
+      local_wallets,
       local_bills,
       reminders_data,
-      local_granted,
-      local_promo_reqs,
       local_banned,
   )
 
@@ -528,8 +393,6 @@ async def load_persistent_state(bot: Bot | None = None):
   USER_MAPPING.clear()
   KNOWN_USERS.clear()
   LAST_BROADCAST.clear()
-  PENDING_PROMO_REQUESTS.clear()
-  GRANTED_PROMO_DISCOUNTS.clear()
   BANNED_USERS_CACHE.clear()
 
   if PG_POOL:
@@ -562,14 +425,11 @@ async def load_persistent_state(bot: Bot | None = None):
           KNOWN_USERS[uid] = datetime.datetime.now()
 
       c_rows = await conn.fetch("SELECT details, bank, country, frozen_until FROM card_details")
-      CARD_DETAILS.clear()
+      CRYPTO_WALLETS.clear()
       for r in c_rows:
-        CARD_DETAILS.append({
-            "details": r["details"],
-            "bank": r["bank"],
-            "country": r["country"],
-            "frozen_until": datetime.datetime.fromisoformat(r["frozen_until"]) if r["frozen_until"] else None,
-        })
+        parsed_w = _parse_stored_crypto_row(r["details"], r["bank"], r["country"], r["frozen_until"])
+        if parsed_w:
+          CRYPTO_WALLETS.append(parsed_w)
 
       b_rows = await conn.fetch("SELECT user_id, service_name, total_price, target_username FROM pending_bills")
       PENDING_BILLS.clear()
@@ -583,66 +443,24 @@ async def load_persistent_state(bot: Bot | None = None):
 
       rem_rows = await conn.fetch("SELECT user_id, remind_at FROM abandoned_reminders")
       reminders_data = [(int(r["user_id"]), r["remind_at"]) for r in rem_rows]
-
-      pg_rows = await conn.fetch("SELECT user_id, promo_code, discount_pct, granted_at FROM promo_granted")
-      for r in pg_rows:
-        uid = int(r["user_id"])
-        GRANTED_PROMO_DISCOUNTS[uid] = {
-            "user_id": uid,
-            "promo_code": r["promo_code"],
-            "discount_pct": int(r["discount_pct"]),
-            "granted_at": r["granted_at"],
-        }
-
-      pr_rows = await conn.fetch(
-          """
-            SELECT request_id, user_id, promo_code, discount_pct, base_amount,
-                   service_name, target_info, status, created_at
-            FROM promo_requests WHERE status = 'pending'
-        """
-      )
-      for r in pr_rows:
-        PENDING_PROMO_REQUESTS[r["request_id"]] = {
-            "request_id": r["request_id"],
-            "user_id": int(r["user_id"]),
-            "promo_code": r["promo_code"],
-            "discount_pct": int(r["discount_pct"]),
-            "base_amount": float(r["base_amount"]),
-            "service_name": r["service_name"],
-            "target_info": r["target_info"],
-            "status": r["status"],
-            "created_at": r["created_at"],
-        }
   else:
     (
         local_mapping,
         local_known,
         local_last_bcast,
-        local_cards,
+        local_wallets,
         local_bills,
         reminders_data,
-        local_granted,
-        local_promo_reqs,
         local_banned,
     ) = await _run_db_sync(_load_sqlite_state_sync)
     BANNED_USERS_CACHE.update(local_banned)
     USER_MAPPING.update(local_mapping)
     KNOWN_USERS.update(local_known)
     LAST_BROADCAST.update(local_last_bcast)
-    CARD_DETAILS.clear()
-    CARD_DETAILS.extend(local_cards)
+    CRYPTO_WALLETS.clear()
+    CRYPTO_WALLETS.extend(local_wallets)
     PENDING_BILLS.clear()
     PENDING_BILLS.update(local_bills)
-    GRANTED_PROMO_DISCOUNTS.update(local_granted)
-    PENDING_PROMO_REQUESTS.update(local_promo_reqs)
-
-  for uid, promo_info in list(GRANTED_PROMO_DISCOUNTS.items()):
-    if uid in PENDING_BILLS:
-      base_p = float(PENDING_BILLS[uid].get("base_price") or PENDING_BILLS[uid].get("total_price") or 0)
-      PENDING_BILLS[uid]["base_price"] = base_p
-      PENDING_BILLS[uid]["total_price"] = _calculate_discounted_price(base_p, int(promo_info["discount_pct"]))
-      PENDING_BILLS[uid]["promo_code"] = promo_info["promo_code"]
-      PENDING_BILLS[uid]["discount_pct"] = int(promo_info["discount_pct"])
 
   if bot:
     now = datetime.datetime.now()
@@ -1160,334 +978,62 @@ async def delete_pending_bill_db(user_id: int):
       await _run_db_sync(_delete_pending_bill_sqlite_sync, user_id)
 
 
-# === ЛОГИКА ПРОМОКОДОВ (ПЕРВЫЙ ЗАКАЗ, ОДИН РАЗ, РУЧНОЕ ОДОБРЕНИЕ, СОХРАНЕНИЕ ДО ОПЛАТЫ) ===
-def _user_has_any_order_sqlite_sync(user_id: int) -> bool:
-  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
-    row = conn.execute("SELECT COUNT(*) FROM orders WHERE user_id = ?", (int(user_id),)).fetchone()
-    return int(row[0] if row else 0) > 0
-
-
-async def _user_has_any_order_db(user_id: int) -> bool:
-  if PG_POOL:
-    async with PG_POOL.acquire() as conn:
-      cnt = await conn.fetchval("SELECT COUNT(*) FROM orders WHERE user_id = $1", int(user_id))
-      return int(cnt or 0) > 0
-  return await _run_db_sync(_user_has_any_order_sqlite_sync, user_id)
-
-
-def _save_granted_promo_sqlite_sync(uid: int, promo_code: str, discount_pct: int, now_str: str):
-  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
-    conn.execute(
-        """
-          INSERT OR REPLACE INTO promo_granted (user_id, promo_code, discount_pct, granted_at)
-          VALUES (?, ?, ?, ?)
-      """,
-        (uid, promo_code, int(discount_pct), now_str),
-    )
-    conn.commit()
-
-
-async def _save_granted_promo_db(user_id: int, promo_code: str, discount_pct: int):
-  uid = int(user_id)
-  now_str = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
-  GRANTED_PROMO_DISCOUNTS[uid] = {
-      "user_id": uid,
-      "promo_code": promo_code,
-      "discount_pct": int(discount_pct),
-      "granted_at": now_str,
-  }
-  if PG_POOL:
-    async with PG_POOL.acquire() as conn:
-      await conn.execute(
-          """
-            INSERT INTO promo_granted (user_id, promo_code, discount_pct, granted_at)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (user_id) DO UPDATE SET
-                promo_code = EXCLUDED.promo_code,
-                discount_pct = EXCLUDED.discount_pct,
-                granted_at = EXCLUDED.granted_at
-        """,
-          uid,
-          promo_code,
-          int(discount_pct),
-          now_str,
-      )
-  else:
-    async with _DB_WRITE_LOCK:
-      await _run_db_sync(_save_granted_promo_sqlite_sync, uid, promo_code, int(discount_pct), now_str)
-
-
-def _delete_granted_promo_sqlite_sync(uid: int):
-  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
-    conn.execute("DELETE FROM promo_granted WHERE user_id = ?", (uid,))
-    conn.commit()
-
-
-async def _delete_granted_promo_db(user_id: int):
-  uid = int(user_id)
-  GRANTED_PROMO_DISCOUNTS.pop(uid, None)
-  if PG_POOL:
-    async with PG_POOL.acquire() as conn:
-      await conn.execute("DELETE FROM promo_granted WHERE user_id = $1", uid)
-  else:
-    async with _DB_WRITE_LOCK:
-      await _run_db_sync(_delete_granted_promo_sqlite_sync, uid)
-
-
-def _get_granted_promo_sqlite_sync(uid: int) -> dict | None:
-  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
-    row = conn.execute(
-        "SELECT user_id, promo_code, discount_pct, granted_at FROM promo_granted WHERE user_id = ?",
-        (uid,),
-    ).fetchone()
-    if row:
-      return {
-          "user_id": int(row[0]),
-          "promo_code": row[1],
-          "discount_pct": int(row[2]),
-          "granted_at": row[3],
-      }
-    return None
-
-
-async def _get_active_granted_promo(user_id: int, check_db: bool = False) -> dict | None:
-  uid = int(user_id)
-  cached = GRANTED_PROMO_DISCOUNTS.get(uid)
-  if not check_db:
-    return cached
-
-  if await _user_has_any_order_db(uid):
-    if uid in GRANTED_PROMO_DISCOUNTS:
-      await _delete_granted_promo_db(uid)
-    return None
-  if await _get_promo_redemption_db(uid):
-    if uid in GRANTED_PROMO_DISCOUNTS:
-      await _delete_granted_promo_db(uid)
-    return None
-
-  if cached:
-    return cached
-
-  if PG_POOL:
-    async with PG_POOL.acquire() as conn:
-      row = await conn.fetchrow(
-          "SELECT user_id, promo_code, discount_pct, granted_at FROM promo_granted WHERE user_id = $1",
-          uid,
-      )
-      if row:
-        info = {
-            "user_id": int(row["user_id"]),
-            "promo_code": row["promo_code"],
-            "discount_pct": int(row["discount_pct"]),
-            "granted_at": row["granted_at"],
-        }
-        GRANTED_PROMO_DISCOUNTS[uid] = info
-        return info
-  else:
-    info = await _run_db_sync(_get_granted_promo_sqlite_sync, uid)
-    if info:
-      GRANTED_PROMO_DISCOUNTS[uid] = info
-      return info
-  return None
-
-
-def _get_promo_redemption_sqlite_sync(user_id: int) -> dict | None:
-  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
-    row = conn.execute(
-        "SELECT user_id, promo_code, discount_pct, redeemed_at FROM promo_redemptions WHERE user_id = ?",
-        (int(user_id),),
-    ).fetchone()
-    if row:
-      return {
-          "user_id": int(row[0]),
-          "promo_code": row[1],
-          "discount_pct": int(row[2]),
-          "redeemed_at": row[3],
-      }
-    return None
-
-
-async def _get_promo_redemption_db(user_id: int) -> dict | None:
-  if PG_POOL:
-    async with PG_POOL.acquire() as conn:
-      row = await conn.fetchrow(
-          "SELECT user_id, promo_code, discount_pct, redeemed_at FROM promo_redemptions WHERE user_id = $1",
-          int(user_id),
-      )
-      if row:
-        return {
-            "user_id": int(row["user_id"]),
-            "promo_code": row["promo_code"],
-            "discount_pct": int(row["discount_pct"]),
-            "redeemed_at": row["redeemed_at"],
-        }
-      return None
-  return await _run_db_sync(_get_promo_redemption_sqlite_sync, user_id)
-
-
-def _record_promo_redemption_sqlite_sync(user_id: int, promo_code: str, discount_pct: int, now_str: str):
-  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
-    conn.execute(
-        """
-          INSERT OR IGNORE INTO promo_redemptions (user_id, promo_code, discount_pct, redeemed_at)
-          VALUES (?, ?, ?, ?)
-      """,
-        (int(user_id), promo_code, int(discount_pct), now_str),
-    )
-    conn.commit()
-
-
-async def _record_promo_redemption_db(user_id: int, promo_code: str, discount_pct: int):
-  now_str = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
-  if PG_POOL:
-    async with PG_POOL.acquire() as conn:
-      await conn.execute(
-          """
-            INSERT INTO promo_redemptions (user_id, promo_code, discount_pct, redeemed_at)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (user_id) DO NOTHING
-        """,
-          int(user_id),
-          promo_code,
-          int(discount_pct),
-          now_str,
-      )
-  else:
-    async with _DB_WRITE_LOCK:
-      await _run_db_sync(_record_promo_redemption_sqlite_sync, user_id, promo_code, discount_pct, now_str)
-
-
-async def _consume_promo_discount_after_payment(user_id: int):
-  """Списывает одноразовую скидку на первый заказ после оплаты услуги."""
-  uid = int(user_id)
-  granted = GRANTED_PROMO_DISCOUNTS.get(uid)
-  if granted:
-    await _record_promo_redemption_db(uid, granted["promo_code"], int(granted["discount_pct"]))
-  await _delete_granted_promo_db(uid)
-
-  journey = CLIENT_JOURNEY.get(uid)
-  if journey is not None:
-    journey.pop("promo_code", None)
-    journey.pop("discount_pct", None)
-    journey.pop("base_price", None)
-
-
-def _save_promo_request_sqlite_sync(req: dict):
-  with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
-    conn.execute(
-        """
-          INSERT OR REPLACE INTO promo_requests (
-              request_id, user_id, promo_code, discount_pct, base_amount,
-              service_name, target_info, status, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      """,
-        (
-            req["request_id"],
-            int(req["user_id"]),
-            req["promo_code"],
-            int(req["discount_pct"]),
-            float(req["base_amount"]),
-            req["service_name"],
-            req["target_info"],
-            req["status"],
-            req["created_at"],
-        ),
-    )
-    conn.commit()
-
-
-async def _save_promo_request_db(req: dict):
-  if PG_POOL:
-    async with PG_POOL.acquire() as conn:
-      await conn.execute(
-          """
-            INSERT INTO promo_requests (
-                request_id, user_id, promo_code, discount_pct, base_amount,
-                service_name, target_info, status, created_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            ON CONFLICT (request_id) DO UPDATE SET status = EXCLUDED.status
-        """,
-          req["request_id"],
-          int(req["user_id"]),
-          req["promo_code"],
-          int(req["discount_pct"]),
-          float(req["base_amount"]),
-          req["service_name"],
-          req["target_info"],
-          req["status"],
-          req["created_at"],
-      )
-  else:
-    async with _DB_WRITE_LOCK:
-      await _run_db_sync(_save_promo_request_sqlite_sync, req)
-
-
-def _calculate_discounted_price(base_price: float | int, discount_pct: int) -> float:
-  base = float(base_price)
-  discounted = round(base * (1.0 - (int(discount_pct) / 100.0)), 2)
-  if discounted < 0:
-    discounted = 0.0
-  if discounted.is_integer():
-    return float(int(discounted))
-  return discounted
-
-
-def _add_card_sqlite_sync(details: str, bank: str, country: str):
+def _add_crypto_wallet_sqlite_sync(address: str, coin: str, network: str):
   with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute(
         "INSERT INTO card_details (details, bank, country, frozen_until) VALUES (?, ?, ?, NULL)",
-        (details, bank, country),
+        (address, coin, network),
     )
     conn.commit()
 
 
-async def add_card_db(details: str, bank: str, country: str):
+async def add_crypto_wallet_db(address: str, coin: str, network: str):
   if PG_POOL:
     async with PG_POOL.acquire() as conn:
       await conn.execute(
           "INSERT INTO card_details (details, bank, country, frozen_until) VALUES ($1, $2, $3, NULL)",
-          details,
-          bank,
-          country,
+          address,
+          coin,
+          network,
       )
   else:
     async with _DB_WRITE_LOCK:
-      await _run_db_sync(_add_card_sqlite_sync, details, bank, country)
+      await _run_db_sync(_add_crypto_wallet_sqlite_sync, address, coin, network)
 
 
-def _sync_card_details_sqlite_sync(cards_snapshot: list[dict]):
+def _sync_crypto_wallets_sqlite_sync(wallets_snapshot: list[dict]):
   with sqlite3.connect("bot_database.db", timeout=10.0) as conn:
     conn.execute("DELETE FROM card_details")
-    for c in cards_snapshot:
+    for w in wallets_snapshot:
       conn.execute(
           "INSERT INTO card_details (details, bank, country, frozen_until) VALUES (?, ?, ?, ?)",
           (
-              c["details"],
-              c["bank"],
-              c["country"],
-              c["frozen_until"].isoformat() if c["frozen_until"] else None,
+              w["address"],
+              w["coin"],
+              w["network"],
+              w["frozen_until"].isoformat() if w["frozen_until"] else None,
           ),
       )
     conn.commit()
 
 
-async def sync_card_details_db():
+async def sync_crypto_wallets_db():
   if PG_POOL:
     async with PG_POOL.acquire() as conn:
       async with conn.transaction():
         await conn.execute("DELETE FROM card_details")
-        for c in CARD_DETAILS:
+        for w in CRYPTO_WALLETS:
           await conn.execute(
               "INSERT INTO card_details (details, bank, country, frozen_until) VALUES ($1, $2, $3, $4)",
-              c["details"],
-              c["bank"],
-              c["country"],
-              c["frozen_until"].isoformat() if c["frozen_until"] else None,
+              w["address"],
+              w["coin"],
+              w["network"],
+              w["frozen_until"].isoformat() if w["frozen_until"] else None,
           )
   else:
-    snapshot = list(CARD_DETAILS)
+    snapshot = list(CRYPTO_WALLETS)
     async with _DB_WRITE_LOCK:
-      await _run_db_sync(_sync_card_details_sqlite_sync, snapshot)
+      await _run_db_sync(_sync_crypto_wallets_sqlite_sync, snapshot)
 
 
 # === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
@@ -1654,8 +1200,6 @@ async def track_client_step(
   if rank >= STEP_RANK["summary"]:
     unpaid_flag = True
 
-  granted = GRANTED_PROMO_DISCOUNTS.get(uid)
-
   CLIENT_JOURNEY[uid] = {
       "user_id": uid,
       "username": user.username or prev.get("username") or USER_MAPPING.get(uid),
@@ -1676,8 +1220,6 @@ async def track_client_step(
       "problem_kind": problem_kind if problem_kind is not None else prev.get("problem_kind"),
       "problem_query": problem_query if problem_query is not None else prev.get("problem_query"),
       "has_unpaid_active": unpaid_flag,
-      "promo_code": granted["promo_code"] if granted else None,
-      "discount_pct": int(granted["discount_pct"]) if granted else 0,
       "updated_at": datetime.datetime.now().strftime("%d.%m %H:%M"),
   }
 
@@ -1922,24 +1464,12 @@ async def _issue_bill_to_client(
       if forbidden_msg:
         return False, f"❌ Отправка запрещена: {forbidden_msg}."
 
-  granted = await _get_active_granted_promo(target_user_id, check_db=True)
-  base_amount = float(amount)
-  if granted:
-    discount_pct = int(granted["discount_pct"])
-    promo_code = granted["promo_code"]
-    final_amount = _calculate_discounted_price(base_amount, discount_pct)
-  else:
-    discount_pct = 0
-    promo_code = None
-    final_amount = base_amount
-
+  final_amount = float(amount)
   prev_target = (CLIENT_JOURNEY.get(target_user_id) or {}).get("target") or "По счету менеджера"
   bill_obj = {
       "service_name": service_name,
       "total_price": final_amount,
-      "base_price": base_amount,
-      "promo_code": promo_code,
-      "discount_pct": discount_pct,
+      "base_price": final_amount,
       "target_username": prev_target,
   }
   PENDING_BILLS[target_user_id] = bill_obj
@@ -1952,20 +1482,12 @@ async def _issue_bill_to_client(
     journey["step_label"] = STEP_LABELS["payment_menu"]
     journey["service_name"] = service_name
     journey["price"] = final_amount
-    journey["base_price"] = base_amount
-    journey["promo_code"] = promo_code
-    journey["discount_pct"] = discount_pct
+    journey["base_price"] = final_amount
     journey["has_unpaid_active"] = True
     journey["service_selected"] = True
     journey["order_status"] = "⏳ Ожидает оплаты счёта"
 
-  if promo_code and discount_pct > 0 and base_amount > final_amount:
-    price_line = (
-        f"💵 <b>Сумма к оплате: <s>{_format_price(base_amount)}$</s> → {_format_price(final_amount)}$</b> "
-        f"<i>(промокод <b>{promo_code}</b> -{discount_pct}%)</i>"
-    )
-  else:
-    price_line = f"💵 <b>Сумма к оплате: {_format_price(final_amount)}$</b>"
+  price_line = f"💵 <b>Сумма к оплате: {_format_price(final_amount)}$</b>"
 
   parts_text = []
   if accompanying_text:
@@ -1974,7 +1496,7 @@ async def _issue_bill_to_client(
       f"🧾 <b>Вам выставлен счет на {service_name}</b>\n\n"
       f"• Услуга: <b>{service_name}</b>\n"
       f"{price_line}\n\n"
-      f"Выберите способ оплаты ниже или примените промокод (на первый заказ):"
+      f"Выберите способ оплаты ниже:"
   )
   bill_text = "\n".join(parts_text)
 
@@ -2014,13 +1536,13 @@ def _parse_bill_input_text(raw_text: str) -> tuple[str, float] | None:
 def _build_catalog_keyboard() -> InlineKeyboardMarkup:
   return InlineKeyboardMarkup(
       inline_keyboard=[
-          [InlineKeyboardButton(text="🔍 Доксинг — 20$", callback_data="srv_Доксинг_20", style="primary")],
-          [InlineKeyboardButton(text="💣 Снос Telegram аккаунта — 40$", callback_data="srv_Снос_Telegram_аккаунта_40", style="danger")],
-          [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 60$", callback_data="srv_DDos-атака_сайта_60", style="danger")],
-          [InlineKeyboardButton(text="📸 Взлом Instagram — 80$", callback_data="srv_Взлом_Instagram_80", style="primary")],
-          [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 100$", callback_data="srv_Взлом_Telegram_аккаунта_100", style="danger")],
-          [InlineKeyboardButton(text="💣 Снос TG канала или бота — 150$", callback_data="srv_Снос_TG_канала_или_бота_150", style="primary")],
-          [InlineKeyboardButton(text="🌐 Снос сайта — 200$", callback_data="srv_Снос_сайта_200", style="danger")],
+          [InlineKeyboardButton(text="🔍 Доксинг — 50$", callback_data="srv_Доксинг_50", style="primary")],
+          [InlineKeyboardButton(text="💣 Снос Telegram аккаунта — 100$", callback_data="srv_Снос_Telegram_аккаунта_100", style="danger")],
+          [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 150$", callback_data="srv_DDos-атака_сайта_150", style="danger")],
+          [InlineKeyboardButton(text="📸 Взлом Instagram — 200$", callback_data="srv_Взлом_Instagram_200", style="primary")],
+          [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 250$", callback_data="srv_Взлом_Telegram_аккаунта_250", style="danger")],
+          [InlineKeyboardButton(text="💣 Снос TG канала или бота — 400$", callback_data="srv_Снос_TG_канала_или_бота_400", style="primary")],
+          [InlineKeyboardButton(text="🌐 Снос сайта — 700$", callback_data="srv_Снос_сайта_700", style="danger")],
           [InlineKeyboardButton(text="🛠 Особый заказ — Рассчитать стоимость", callback_data="srv_special_order", style="primary")],
           [InlineKeyboardButton(text="📖 О услугах", url="https://telegra.ph/Podrobnyj-gajd-po-uslugam-i-oformleniyu-zakaza-11-20-2")],
           [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_home", style="danger")],
@@ -2031,7 +1553,6 @@ def _build_catalog_keyboard() -> InlineKeyboardMarkup:
 async def _get_payment_context(user_id: int, state: FSMContext) -> dict:
   data = await state.get_data()
   bill = PENDING_BILLS.get(user_id, {})
-  granted = GRANTED_PROMO_DISCOUNTS.get(user_id)
 
   raw_price = data.get("total_price")
   if raw_price is None:
@@ -2041,67 +1562,63 @@ async def _get_payment_context(user_id: int, state: FSMContext) -> dict:
   if base_price is None:
     base_price = bill.get("base_price", raw_price)
 
-  if granted:
-    promo_code = granted["promo_code"]
-    discount_pct = int(granted["discount_pct"])
-  else:
-    promo_code = None
-    discount_pct = 0
-
-  if promo_code and discount_pct > 0:
-    final_price = _calculate_discounted_price(base_price, discount_pct)
-  else:
-    final_price = float(raw_price)
-    base_price = float(base_price)
-
+  final_price = float(raw_price)
   service_name = data.get("service_name") or bill.get("service_name") or "Особый заказ"
   target_username = data.get("target_username") or bill.get("target_username") or "По счету менеджера"
-  payment_method = data.get("payment_method") or "card"
+  payment_method = data.get("payment_method") or "crypto"
   return {
       "total_price": final_price,
       "base_price": float(base_price),
-      "promo_code": promo_code,
-      "discount_pct": discount_pct,
       "service_name": service_name,
       "target_username": target_username,
       "payment_method": payment_method,
   }
 
 
-def _format_amount_with_promo(ctx: dict) -> str:
-  total_price = ctx["total_price"]
-  base_price = ctx.get("base_price", total_price)
-  promo_code = ctx.get("promo_code")
-  discount_pct = int(ctx.get("discount_pct") or 0)
-  if promo_code and discount_pct > 0 and float(base_price) > float(total_price):
-    return (
-        f"<s>{_format_price(base_price)}$</s> → <b>{_format_price(total_price)}$</b> "
-        f"<b>(-{discount_pct}%)</b>"
-    )
-  return f"<b>{_format_price(total_price)}$</b>"
+def has_active_crypto_wallet(network: str) -> bool:
+  """Проверяет, есть ли хотя бы один активный (не зафриженный) криптокошелёк для сети TON или TRC20."""
+  net_upper = network.strip().upper()
+  now = datetime.datetime.now()
+  for w in CRYPTO_WALLETS:
+    if w["network"].upper() == net_upper:
+      if w["frozen_until"] and w["frozen_until"] > now:
+        continue
+      if w["frozen_until"] and w["frozen_until"] <= now:
+        w["frozen_until"] = None
+      return True
+  return False
+
+
+def get_next_crypto_wallet(network: str) -> dict | None:
+  net_upper = network.strip().upper()
+  now = datetime.datetime.now()
+  active = []
+  for w in CRYPTO_WALLETS:
+    if w["network"].upper() == net_upper:
+      if w["frozen_until"] and w["frozen_until"] > now:
+        continue
+      if w["frozen_until"] and w["frozen_until"] <= now:
+        w["frozen_until"] = None
+      active.append(w)
+  if not active:
+    return None
+  if net_upper not in CRYPTO_POINTERS:
+    CRYPTO_POINTERS[net_upper] = 0
+  index = CRYPTO_POINTERS[net_upper] % len(active)
+  chosen = active[index]
+  CRYPTO_POINTERS[net_upper] = (index + 1) % len(active)
+  return chosen
 
 
 def _build_payment_keyboard() -> InlineKeyboardMarkup:
-  rows: list[list[InlineKeyboardButton]] = []
-
-  card_buttons: list[InlineKeyboardButton] = []
-  card_options = [
-      ("RUB", "💳 Рубли (RUB)", "primary"),
-      ("UAH", "💳 Гривны (UAH)", "danger"),
-      ("KZT", "💳 Тенге (KZT)", "primary"),
-      ("BYN", "💳 BYN", "danger"),
+  rows: list[list[InlineKeyboardButton]] = [
+      [InlineKeyboardButton(text="🤖 CryptoBot", callback_data="pay_cryptobot", style="primary")],
   ]
-  for curr_code, label, style in card_options:
-    if has_active_card_for_currency(curr_code):
-      card_buttons.append(InlineKeyboardButton(text=label, callback_data=f"pay_currency_{curr_code}", style=style))
+  if has_active_crypto_wallet("TON"):
+    rows.append([InlineKeyboardButton(text="💎 USDT TON", callback_data="pay_crypto_TON", style="primary")])
+  if has_active_crypto_wallet("TRC20"):
+    rows.append([InlineKeyboardButton(text="💎 USDT TRC20", callback_data="pay_crypto_TRC20", style="primary")])
 
-  for i in range(0, len(card_buttons), 2):
-    rows.append(card_buttons[i : i + 2])
-
-  rows.append([InlineKeyboardButton(text="⭐️ Оплата звёздами", callback_data="pay_stars", style="primary")])
-  rows.append([InlineKeyboardButton(text="🤖 CryptoBot", callback_data="pay_cryptobot", style="primary")])
-  rows.append([InlineKeyboardButton(text="🎟 Промокод", callback_data="enter_promocode", style="primary")])
-  rows.append([InlineKeyboardButton(text="💬 Нужна помощь", callback_data="payment_help_manager", style="primary")])
   rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_from_payment", style="danger")])
 
   return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -2134,86 +1651,6 @@ async def track_user(user):
     clean_username = user.username.lstrip("@") if user.username else None
     _register_user_mapping(user.id, clean_username)
     asyncio.create_task(save_user_to_db(user))
-
-
-# === ВАЛЮТЫ ДЛЯ ОПЛАТЫ КАРТОЙ / БАНКОВСКИМ ПЕРЕВОДОМ ===
-CURRENCY_CONFIG = {
-    "RUB": {"country": "Россия", "name": "Рубли (RUB)", "symbol": "₽"},
-    "BYN": {"country": "Беларусь", "name": "BYN", "symbol": "BYN"},
-    "UAH": {"country": "Украина", "name": "Гривны (UAH)", "symbol": "грн."},
-    "KZT": {"country": "Казахстан", "name": "Тенге (KZT)", "symbol": "₸"},
-}
-
-
-def has_active_card_for_currency(curr_code: str) -> bool:
-  """Проверяет, есть ли хотя бы одна активная (не зафриженная) карта под данную валюту/страну."""
-  config = CURRENCY_CONFIG.get(curr_code)
-  if not config:
-    return False
-  country = config["country"]
-  now = datetime.datetime.now()
-  for card in CARD_DETAILS:
-    if card["country"].lower() == country.lower():
-      if card["frozen_until"] and card["frozen_until"] > now:
-        continue
-      if card["frozen_until"] and card["frozen_until"] <= now:
-        card["frozen_until"] = None
-      return True
-  return False
-
-
-def get_next_card(country: str):
-  now = datetime.datetime.now()
-  active = []
-  for card in CARD_DETAILS:
-    if card["country"].lower() == country.lower():
-      if card["frozen_until"] and card["frozen_until"] > now:
-        continue
-      if card["frozen_until"] and card["frozen_until"] <= now:
-        card["frozen_until"] = None
-      active.append(card)
-  if not active:
-    return None
-  if country not in CARD_POINTERS:
-    CARD_POINTERS[country] = 0
-  index = CARD_POINTERS[country] % len(active)
-  chosen_card = active[index]
-  CARD_POINTERS[country] = (index + 1) % len(active)
-  return chosen_card
-
-
-async def get_exchange_rate(target_currency: str) -> float:
-  now_ts = time.monotonic()
-  cached = _EXCHANGE_RATE_CACHE.get(target_currency)
-  if cached and (now_ts - cached[1]) < _EXCHANGE_RATE_TTL:
-    return cached[0]
-
-  fallback_rates = {
-      "RUB": 95.0,
-      "BYN": 3.3,
-      "KZT": 480.0,
-      "UAH": 41.5,
-  }
-  url = "https://open.er-api.com/v6/latest/USD"
-  try:
-    session = await _get_http_session()
-    async with session.get(url) as response:
-      if response.status == 200:
-        data = await response.json()
-        rates = data.get("rates", {})
-        for code, val in rates.items():
-          if isinstance(val, (int, float)):
-            _EXCHANGE_RATE_CACHE[code] = (float(val), now_ts)
-        if target_currency in rates:
-          rate_val = float(rates[target_currency])
-          _EXCHANGE_RATE_CACHE[target_currency] = (rate_val, now_ts)
-          return rate_val
-  except Exception as e:
-    logger.warning(f"Не удалось получить курс для {target_currency}: {e}")
-
-  rate_val = fallback_rates.get(target_currency, 1.0)
-  _EXCHANGE_RATE_CACHE[target_currency] = (rate_val, now_ts)
-  return rate_val
 
 
 # === ГАРАНТИЯ И ПОКАЗАТЕЛИ ===
@@ -2461,17 +1898,7 @@ async def render_step(
 # === ГЛАВНОЕ МЕНЮ ===
 async def show_main_menu(event: Message | CallbackQuery, state: FSMContext):
   user_id = event.from_user.id
-  granted = GRANTED_PROMO_DISCOUNTS.get(user_id)
   await state.clear()
-  if granted:
-    await state.update_data(
-        promo_code=granted["promo_code"],
-        discount_pct=int(granted["discount_pct"]),
-    )
-    journey = CLIENT_JOURNEY.get(user_id)
-    if journey is not None:
-      journey["promo_code"] = granted["promo_code"]
-      journey["discount_pct"] = int(granted["discount_pct"])
 
   if user_id not in KNOWN_USERS:
     KNOWN_USERS[user_id] = datetime.datetime.now()
@@ -2592,7 +2019,7 @@ async def _render_summary_step(event: Message | CallbackQuery, state: FSMContext
       "✨ <b>Сводка заказа:</b>\n\n"
       f"• Услуга: <b>{updated_data.get('service_name')}</b>\n"
       f"{get_order_details_text(updated_data)}"
-      f"💵 <b>Сумма к оплате: {_format_amount_with_promo(ctx)}</b>"
+      f"💵 <b>Сумма к оплате: <b>{_format_price(ctx['total_price'])}$</b></b>"
   )
   keyboard = InlineKeyboardMarkup(
       inline_keyboard=[
@@ -2601,360 +2028,6 @@ async def _render_summary_step(event: Message | CallbackQuery, state: FSMContext
       ]
   )
   await render_step(event, state, "summary.jpg", summary_text, keyboard)
-
-
-# === ПРОМОКОДЫ: ВВОД И РУЧНОЕ ПОДТВЕРЖДЕНИЕ АДМИНОМ / МЕНЕДЖЕРОМ ===
-@router.callback_query(F.data == "enter_promocode")
-async def cb_enter_promocode(callback: CallbackQuery, state: FSMContext):
-  await track_user(callback.from_user)
-  user_id = callback.from_user.id
-  back_kb = InlineKeyboardMarkup(
-      inline_keyboard=[[InlineKeyboardButton(text="⬅️ Вернуться к заказу", callback_data="back_to_payment_step", style="danger")]]
-  )
-
-  if await _user_has_any_order_db(user_id):
-    await render_step(
-        callback,
-        state,
-        "payment.jpg",
-        "⚠️ Промокод действует <b>только на первый заказ</b>.",
-        back_kb,
-    )
-    return
-
-  if await _get_promo_redemption_db(user_id):
-    await render_step(
-        callback,
-        state,
-        "payment.jpg",
-        "⚠️ Вы уже использовали промокод. Промокод применяется <b>строго один раз</b> для каждого клиента.",
-        back_kb,
-    )
-    return
-
-  granted = await _get_active_granted_promo(user_id, check_db=True)
-  if granted:
-    await render_step(
-        callback,
-        state,
-        "payment.jpg",
-        f"✅ У вас уже активирована одноразовая скидка <b>-{granted['discount_pct']}%</b> "
-        f"по промокоду <b>{granted['promo_code']}</b> на первый заказ.",
-        back_kb,
-    )
-    return
-
-  ctx = await _get_payment_context(user_id, state)
-  if not ctx.get("base_price"):
-    await state.update_data(base_price=ctx["total_price"], total_price=ctx["total_price"])
-
-  await state.set_state(OrderForm.promocode)
-  text = (
-      "🎟 <b>Активация промокода</b>\n\n"
-      "Впиши промокод <b>одним словом</b> следующим сообщением.\n\n"
-      "<i>Не знаешь как получить — пиши менеджеру (актуальный юзернейм менеджера вы всегда можете найти в нашем телеграм канале) "
-      "и получи секретный промокод на скидку от -10% до -50% на первый заказ!</i>"
-  )
-  await render_step(callback, state, "promocode.jpg", text, back_kb)
-
-
-@router.message(OrderForm.promocode, F.text)
-async def process_promocode_input(message: Message, state: FSMContext):
-  await track_user(message.from_user)
-  user = message.from_user
-  raw_code = message.text.strip()
-  back_kb = InlineKeyboardMarkup(
-      inline_keyboard=[[InlineKeyboardButton(text="⬅️ Вернуться к заказу", callback_data="back_to_payment_step", style="danger")]]
-  )
-
-  if not raw_code or len(raw_code.split()) != 1:
-    await render_step(
-        message,
-        state,
-        "payment.jpg",
-        "❌ <b>Неправильный промокод</b> — АРЕНУ не обманешь)",
-        back_kb,
-    )
-    return
-
-  code_upper = raw_code.upper()
-  discount_pct = PROMO_CODES.get(code_upper)
-  if not discount_pct:
-    await render_step(
-        message,
-        state,
-        "payment.jpg",
-        "❌ <b>Неправильный промокод</b> — АРЕНУ не обманешь)",
-        back_kb,
-    )
-    return
-
-  if await _user_has_any_order_db(user.id):
-    await render_step(
-        message,
-        state,
-        "payment.jpg",
-        "⚠️ Промокод действует <b>только на первый заказ</b>.",
-        back_kb,
-    )
-    return
-
-  existing_redemption = await _get_promo_redemption_db(user.id)
-  if existing_redemption:
-    await render_step(
-        message,
-        state,
-        "payment.jpg",
-        "⚠️ Вы уже использовали промокод. Промокод применяется <b>строго один раз</b> для каждого клиента.",
-        back_kb,
-    )
-    return
-
-  existing_granted = await _get_active_granted_promo(user.id, check_db=True)
-  if existing_granted:
-    await render_step(
-        message,
-        state,
-        "payment.jpg",
-        f"✅ У вас уже активирована одноразовая скидка <b>-{existing_granted['discount_pct']}%</b> "
-        f"по промокоду <b>{existing_granted['promo_code']}</b> на первый заказ.",
-        back_kb,
-    )
-    return
-
-  ctx = await _get_payment_context(user.id, state)
-  base_amount = float(ctx.get("base_price") or ctx.get("total_price") or 0)
-  if base_amount <= 0:
-    await render_step(
-        message,
-        state,
-        "payment.jpg",
-        "⚠️ Сумма заказа ещё не определена. Дождитесь выставления счёта или выберите услугу в каталоге.",
-        back_kb,
-    )
-    return
-
-  for req in PENDING_PROMO_REQUESTS.values():
-    if req["user_id"] == user.id and req["status"] == "pending":
-      await render_step(
-          message,
-          state,
-          "payment.jpg",
-          "⏳ Заявка на активацию промокода уже отправлена! Ожидайте подтверждения менеджера или администратора.",
-          back_kb,
-      )
-      return
-
-  req_id = uuid.uuid4().hex[:12]
-  req_obj = {
-      "request_id": req_id,
-      "user_id": user.id,
-      "promo_code": code_upper,
-      "discount_pct": int(discount_pct),
-      "base_amount": base_amount,
-      "service_name": ctx["service_name"],
-      "target_info": ctx["target_username"],
-      "status": "pending",
-      "created_at": datetime.datetime.now().strftime("%d.%m.%Y %H:%M"),
-  }
-  PENDING_PROMO_REQUESTS[req_id] = req_obj
-  asyncio.create_task(_save_promo_request_db(req_obj))
-
-  await track_client_step(
-      message.bot,
-      user,
-      (CLIENT_JOURNEY.get(user.id) or {}).get("step") or "payment_menu",
-      service_name=ctx["service_name"],
-      price=ctx["total_price"],
-      target=ctx["target_username"],
-      has_unpaid_active=True,
-  )
-  j = CLIENT_JOURNEY.get(user.id)
-  if j is not None:
-    j["step_label"] = "Запросил промокод"
-
-  user_badge = _format_user_badge(user.id, user.username)
-  staff_text = (
-      "🎟 <b>Запрос активации промокода</b>\n\n"
-      f"• Клиент: {user_badge}\n"
-      f"• User ID: <code>{user.id}</code>\n"
-      f"• Промокод: <b>{code_upper}</b> (-{discount_pct}%)\n"
-      f"• Услуга: <b>{ctx['service_name']}</b>\n"
-      f"• Данные заказа / цель: <b>{ctx['target_username']}</b>\n"
-      f"• Сумма к оплате: <b>{_format_price(base_amount)}$</b>\n"
-      f"• Статус / шаг: <b>Запросил промокод</b>"
-  )
-  staff_kb = InlineKeyboardMarkup(
-      inline_keyboard=[
-          [
-              InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"promo_approve_{req_id}", style="success"),
-              InlineKeyboardButton(text="❌ Отменить", callback_data=f"promo_reject_{req_id}", style="danger"),
-          ]
-      ]
-  )
-  for uid in _get_staff_notify_ids():
-    try:
-      await message.bot.send_message(chat_id=uid, text=staff_text, reply_markup=staff_kb, parse_mode="HTML")
-    except Exception as e:
-      logger.warning(f"Не удалось отправить запрос промокода ({uid}): {e}")
-
-  await render_step(
-      message,
-      state,
-      "payment.jpg",
-      "⏳ <b>Заявка на активацию промокода отправлена!</b>\n\n"
-      "Промокод применится после проверки и подтверждения менеджером или администратором.",
-      back_kb,
-  )
-
-
-@router.callback_query(F.data.startswith("promo_approve_"))
-async def cb_promo_approve(callback: CallbackQuery):
-  if not is_manager_authorized(callback.from_user.id):
-    return
-  req_id = callback.data.removeprefix("promo_approve_")
-  req = PENDING_PROMO_REQUESTS.get(req_id)
-  if not req or req.get("status") != "pending":
-    await callback.answer("Заявка уже обработана или не найдена.", show_alert=True)
-    return
-
-  client_id = int(req["user_id"])
-  if await _user_has_any_order_db(client_id):
-    req["status"] = "rejected"
-    asyncio.create_task(_save_promo_request_db(req))
-    PENDING_PROMO_REQUESTS.pop(req_id, None)
-    await callback.answer("У клиента уже есть заказ — промокод только на первый заказ.", show_alert=True)
-    try:
-      await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-      pass
-    return
-
-  if await _get_promo_redemption_db(client_id):
-    req["status"] = "rejected"
-    asyncio.create_task(_save_promo_request_db(req))
-    PENDING_PROMO_REQUESTS.pop(req_id, None)
-    await callback.answer("Клиент уже использовал промокод ранее.", show_alert=True)
-    try:
-      await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-      pass
-    return
-
-  req["status"] = "approved"
-  asyncio.create_task(_save_promo_request_db(req))
-  PENDING_PROMO_REQUESTS.pop(req_id, None)
-
-  discount_pct = int(req["discount_pct"])
-  promo_code = req["promo_code"]
-  await _save_granted_promo_db(client_id, promo_code, discount_pct)
-
-  base_amount = float(req["base_amount"])
-  discounted_price = _calculate_discounted_price(base_amount, discount_pct)
-
-  if client_id in PENDING_BILLS:
-    PENDING_BILLS[client_id]["base_price"] = base_amount
-    PENDING_BILLS[client_id]["total_price"] = discounted_price
-    PENDING_BILLS[client_id]["promo_code"] = promo_code
-    PENDING_BILLS[client_id]["discount_pct"] = discount_pct
-    asyncio.create_task(save_pending_bill_db(client_id, PENDING_BILLS[client_id]))
-
-  if DP_INSTANCE:
-    try:
-      fsm_key = StorageKey(bot_id=callback.bot.id, chat_id=client_id, user_id=client_id)
-      client_ctx = FSMContext(storage=DP_INSTANCE.storage, key=fsm_key)
-      cur_data = await client_ctx.get_data()
-      cur_base = float(cur_data.get("base_price") or cur_data.get("total_price") or base_amount)
-      cur_disc = _calculate_discounted_price(cur_base, discount_pct)
-      await client_ctx.update_data(
-          base_price=cur_base,
-          total_price=cur_disc,
-          promo_code=promo_code,
-          discount_pct=discount_pct,
-      )
-      if cur_base != base_amount:
-        base_amount = cur_base
-        discounted_price = cur_disc
-    except Exception as e:
-      logger.warning(f"Не удалось обновить FSM клиента {client_id} при подтверждении промокода: {e}")
-
-  journey = CLIENT_JOURNEY.get(client_id)
-  if journey is not None:
-    journey["base_price"] = base_amount
-    journey["price"] = discounted_price
-    journey["promo_code"] = promo_code
-    journey["discount_pct"] = discount_pct
-
-  if not _is_banned_fast(client_id, USER_MAPPING.get(client_id)):
-    try:
-      await callback.bot.send_message(
-          chat_id=client_id,
-          text=(
-              f"🎉 <b>Поздравляем! Вы получили скидку -{discount_pct}% на один первый заказ!</b>\n\n"
-              f"• Промокод: <b>{promo_code}</b>\n"
-              f"💵 <b>Сумма к оплате: <s>{_format_price(base_amount)}$</s> → {_format_price(discounted_price)}$</b> (-{discount_pct}%)"
-          ),
-          reply_markup=InlineKeyboardMarkup(
-              inline_keyboard=[[InlineKeyboardButton(text="💳 Перейти к оплате", callback_data="back_to_payment_step", style="primary")]]
-          ),
-          parse_mode="HTML",
-      )
-    except Exception as e:
-      logger.warning(f"Не удалось уведомить клиента {client_id} об одобрении промокода: {e}")
-
-  await callback.answer("Промокод подтверждён и сохранён на один первый заказ.")
-  try:
-    await callback.message.edit_reply_markup(reply_markup=None)
-  except Exception:
-    pass
-  await callback.message.reply(
-      f"✅ Промокод <b>{promo_code}</b> (-{discount_pct}%) подтверждён для клиента <code>{client_id}</code>. "
-      f"Сумма к оплате: <b>{_format_price(discounted_price)}$</b>.",
-      parse_mode="HTML",
-  )
-
-
-@router.callback_query(F.data.startswith("promo_reject_"))
-async def cb_promo_reject(callback: CallbackQuery):
-  if not is_manager_authorized(callback.from_user.id):
-    return
-  req_id = callback.data.removeprefix("promo_reject_")
-  req = PENDING_PROMO_REQUESTS.get(req_id)
-  if not req or req.get("status") != "pending":
-    await callback.answer("Заявка уже обработана или не найдена.", show_alert=True)
-    return
-
-  client_id = int(req["user_id"])
-  req["status"] = "rejected"
-  asyncio.create_task(_save_promo_request_db(req))
-  PENDING_PROMO_REQUESTS.pop(req_id, None)
-
-  if not _is_banned_fast(client_id, USER_MAPPING.get(client_id)):
-    try:
-      await callback.bot.send_message(
-          chat_id=client_id,
-          text=(
-              "❌ <b>Вы не выполнили условия акции для активации скидки</b> — условия не соблюдены.\n\n"
-              "Напишите менеджеру (актуальный юзернейм менеджера вы всегда можете найти в нашем телеграм канале) "
-              "и выполните условия, чтобы получить персональную скидку."
-          ),
-          reply_markup=InlineKeyboardMarkup(
-              inline_keyboard=[[InlineKeyboardButton(text="⬅️ Вернуться к заказу", callback_data="back_to_payment_step", style="primary")]]
-          ),
-          parse_mode="HTML",
-      )
-    except Exception as e:
-      logger.warning(f"Не удалось уведомить клиента {client_id} об отклонении промокода: {e}")
-
-  await callback.answer("Заявка на промокод отклонена.")
-  try:
-    await callback.message.edit_reply_markup(reply_markup=None)
-  except Exception:
-    pass
-  await callback.message.reply(
-      f"❌ Заявка на промокод <b>{req['promo_code']}</b> клиента <code>{client_id}</code> отклонена.",
-      parse_mode="HTML",
-  )
 
 
 # === АДМИНСКИЕ И МЕНЕДЖЕРСКИЕ КОМАНДЫ ===
@@ -3758,8 +2831,19 @@ async def cmd_clear_cache(message: Message):
     return
   BANNER_CACHE.clear()
   _BANNER_FILES_CACHE = None
-  _EXCHANGE_RATE_CACHE.clear()
-  await message.reply("✅ Кеш баннеров и курсов успешно очищен.")
+  await message.reply("✅ Кеш баннеров успешно очищен.")
+
+
+def _parse_crypto_add_args(raw_args: str) -> tuple[str, str, str] | None:
+  parts = raw_args.strip().split()
+  if len(parts) < 3:
+    return None
+  network = parts[-1].strip().upper()
+  coin = parts[-2].strip().upper()
+  address = " ".join(parts[:-2]).strip()
+  if not address or coin != "USDT" or network not in {"TON", "TRC20"}:
+    return None
+  return address, coin, network
 
 
 @router.message(Command("add"))
@@ -3770,28 +2854,31 @@ async def cmd_add_requisites(message: Message):
   if len(args) < 2:
     await message.reply(
         "❌ Использование:\n"
-        "• Карта/СБП: `/add +79990001122 ОзонБанк Россия`",
+        "• Крипта: `/add <кошелёк> USDT TON` или `/add <кошелёк> USDT TRC20`\n"
+        "Пример: `/add UQDwk7PZoWr0zHv-BItBEGxnq4uyj81z6BlIw74heDgF-Shd USDT TON`",
         parse_mode="Markdown",
     )
     return
 
-  parts = args[1].strip().split()
-  if len(parts) < 3:
-    await message.reply("❌ Неверный формат. Пример: `/add +79990001122 ОзонБанк Россия`", parse_mode="Markdown")
+  parsed = _parse_crypto_add_args(args[1])
+  if not parsed:
+    await message.reply(
+        "❌ Неверный формат. Пример:\n"
+        "`/add UQDwk7PZoWr0zHv-BItBEGxnq4uyj81z6BlIw74heDgF-Shd USDT TON`",
+        parse_mode="Markdown",
+    )
     return
 
-  country = parts[-1]
-  bank = parts[-2]
-  details = " ".join(parts[:-2])
-  CARD_DETAILS.append({
-      "details": details,
-      "bank": bank,
-      "country": country,
+  address, coin, network = parsed
+  CRYPTO_WALLETS.append({
+      "address": address,
+      "coin": coin,
+      "network": network,
       "frozen_until": None,
   })
-  asyncio.create_task(add_card_db(details, bank, country))
+  asyncio.create_task(add_crypto_wallet_db(address, coin, network))
   await message.reply(
-      f"✅ Реквизиты добавлены!\n🌍 {country} | 🏦 {bank}\n<code>{details}</code>",
+      f"✅ Криптореквизиты добавлены!\n🪙 Монета: <b>{coin}</b> | 🌐 Сеть: <b>{network}</b>\n<code>{address}</code>",
       parse_mode="HTML",
   )
 
@@ -3800,27 +2887,25 @@ async def cmd_add_requisites(message: Message):
 async def cmd_delete_requisites(message: Message):
   if not is_admin_authorized(message.from_user.id):
     return
-  global CARD_DETAILS
+  global CRYPTO_WALLETS
   args = message.text.split(maxsplit=1)
   if len(args) < 2:
-    await message.reply("❌ Использование: `/delete <реквизиты> <банк> <страна>`", parse_mode="Markdown")
+    await message.reply("❌ Использование: `/delete <кошелёк> USDT TON`", parse_mode="Markdown")
     return
-  parts = args[1].strip().split()
-  if len(parts) < 3:
-    await message.reply("❌ Неверный формат.", parse_mode="Markdown")
+  parsed = _parse_crypto_add_args(args[1])
+  if not parsed:
+    await message.reply("❌ Неверный формат. Пример: `/delete <кошелёк> USDT TON`", parse_mode="Markdown")
     return
 
-  country = parts[-1]
-  bank = parts[-2]
-  details = " ".join(parts[:-2])
-  initial_card_len = len(CARD_DETAILS)
-  CARD_DETAILS = [
-      c
-      for c in CARD_DETAILS
-      if not (c["details"] == details and c["bank"] == bank and c["country"].lower() == country.lower())
+  address, coin, network = parsed
+  initial_len = len(CRYPTO_WALLETS)
+  CRYPTO_WALLETS = [
+      w
+      for w in CRYPTO_WALLETS
+      if not (w["address"] == address and w["coin"].upper() == coin and w["network"].upper() == network)
   ]
-  if len(CARD_DETAILS) < initial_card_len:
-    asyncio.create_task(sync_card_details_db())
+  if len(CRYPTO_WALLETS) < initial_len:
+    asyncio.create_task(sync_crypto_wallets_db())
     await message.reply("✅ Удалено.")
   else:
     await message.reply("❌ Не найдено.")
@@ -3832,25 +2917,23 @@ async def cmd_freeze_requisites(message: Message):
     return
   args = message.text.split(maxsplit=1)
   if len(args) < 2:
-    await message.reply("❌ Использование: `/freeze <реквизиты> <банк> <страна>`", parse_mode="Markdown")
+    await message.reply("❌ Использование: `/freeze <кошелёк> USDT TON`", parse_mode="Markdown")
     return
-  parts = args[1].strip().split()
-  if len(parts) < 3:
-    await message.reply("❌ Неверный формат.", parse_mode="Markdown")
+  parsed = _parse_crypto_add_args(args[1])
+  if not parsed:
+    await message.reply("❌ Неверный формат. Пример: `/freeze <кошелёк> USDT TON`", parse_mode="Markdown")
     return
 
   until_dt = datetime.datetime.now() + datetime.timedelta(hours=24)
-  country = parts[-1]
-  bank = parts[-2]
-  details = " ".join(parts[:-2])
-  found_card = False
-  for card in CARD_DETAILS:
-    if card["details"] == details and card["bank"] == bank and card["country"].lower() == country.lower():
-      card["frozen_until"] = until_dt
-      found_card = True
+  address, coin, network = parsed
+  found_wallet = False
+  for w in CRYPTO_WALLETS:
+    if w["address"] == address and w["coin"].upper() == coin and w["network"].upper() == network:
+      w["frozen_until"] = until_dt
+      found_wallet = True
       break
-  if found_card:
-    asyncio.create_task(sync_card_details_db())
+  if found_wallet:
+    asyncio.create_task(sync_crypto_wallets_db())
     await message.reply("✅ Зафрижено на 24 часа.")
   else:
     await message.reply("❌ Не найдено.")
@@ -3862,50 +2945,49 @@ async def cmd_list_requisites(message: Message):
     return
 
   now = datetime.datetime.now()
-  cards_changed = False
+  wallets_changed = False
 
-  active_cards = []
-  frozen_cards = []
-  for card in CARD_DETAILS:
-    frozen_until = card.get("frozen_until")
+  active_wallets = []
+  frozen_wallets = []
+  for w in CRYPTO_WALLETS:
+    frozen_until = w.get("frozen_until")
     if frozen_until and frozen_until > now:
-      frozen_cards.append((card, frozen_until))
+      frozen_wallets.append((w, frozen_until))
     else:
       if frozen_until is not None:
-        card["frozen_until"] = None
-        cards_changed = True
-      active_cards.append(card)
+        w["frozen_until"] = None
+        wallets_changed = True
+      active_wallets.append(w)
 
-  if cards_changed:
-    asyncio.create_task(sync_card_details_db())
+  if wallets_changed:
+    asyncio.create_task(sync_crypto_wallets_db())
 
   users_in_db_count, bans_count = await get_users_and_bans_counts()
 
   lines = [
-      "📋 <b>Реестр реквизитов</b>",
-      f"• Активных карт/СБП: <b>{len(active_cards)}</b> | Заморожено: <b>{len(frozen_cards)}</b>",
+      "📋 <b>Реестр криптореквизитов</b>",
+      f"• Активных кошельков: <b>{len(active_wallets)}</b> | Заморожено: <b>{len(frozen_wallets)}</b>",
       f"• Пользователей в базе: <b>{users_in_db_count}</b> (банов: <b>{bans_count}</b>)\n",
       "━━━━━━━━━━━━━━━━━━━━",
-      "💳 <b>Актуальные карты / СБП / номера:</b>",
+      "💎 <b>Актуальные кошельки (USDT TON / TRC20):</b>",
   ]
-  if active_cards:
-    for idx, c in enumerate(active_cards, start=1):
-      lines.append(f"  {idx}. 🌍 <b>{c['country']}</b> · 🏦 <b>{c['bank']}</b>\n      └ <code>{c['details']}</code>")
+  if active_wallets:
+    for idx, w in enumerate(active_wallets, start=1):
+      lines.append(f"  {idx}. 🪙 <b>{w['coin']}</b> · 🌐 <b>{w['network']}</b>\n      └ <code>{w['address']}</code>")
   else:
     lines.append("  <i>Нет активных реквизитов.</i>")
 
   lines.append("\n━━━━━━━━━━━━━━━━━━━━")
   lines.append("❄️ <b>Зафриженные на 24 часа:</b>")
-  if not frozen_cards:
+  if not frozen_wallets:
     lines.append("  <i>Нет зафриженных реквизитов.</i>")
   else:
-    lines.append("  💳 <i>Карты / СБП / номера:</i>")
-    for idx, (c, until_dt) in enumerate(frozen_cards, start=1):
+    for idx, (w, until_dt) in enumerate(frozen_wallets, start=1):
       rem = until_dt - now
       rem_hours = max(1, int(rem.total_seconds() // 3600))
       rem_mins = int((rem.total_seconds() % 3600) // 60)
       lines.append(
-          f"    {idx}. 🌍 <b>{c['country']}</b> · 🏦 <b>{c['bank']}</b> — <code>{c['details']}</code>\n"
+          f"    {idx}. 🪙 <b>{w['coin']}</b> · 🌐 <b>{w['network']}</b> — <code>{w['address']}</code>\n"
           f"        └ до {until_dt.strftime('%d.%m %H:%M')} (ост. {rem_hours}ч {rem_mins}м)"
       )
 
@@ -3989,14 +3071,13 @@ async def scheduled_broadcast(bot: Bot):
               "декабря",
           ]
           text = (
-              "✨ <b>Специальное предложение</b>\n\n"
-              f"Твой персональный промокод <b>START</b> на скидку <b>-20%</b> — действует до <b>{target_date.day} {months_ru[target_date.month]}</b>.\n"
-              "Используй промокод <code>START</code> на этапе оплаты — укажи его в разделе промокода при оформлении заказа.\n\n"
+              "✨ <b>Специальное предложение - 20%</b>\n\n"
+              f"Специальное предложение - 20% действует до <b>{target_date.day} {months_ru[target_date.month]}</b>.\n\n"
               "Ждем вас в боте 👇"
           )
           keyboard = InlineKeyboardMarkup(
               inline_keyboard=[
-                  [InlineKeyboardButton(text="✨ Оформить со скидкой", callback_data="catalog_services", style="primary")],
+                  [InlineKeyboardButton(text="✨ Оформить заказ", callback_data="catalog_services", style="primary")],
                   [InlineKeyboardButton(text="🏠 На главную", callback_data="back_home", style="danger")],
               ]
           )
@@ -4369,15 +3450,10 @@ async def back_to_payment_step(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(OrderForm.service, F.data == "srv_special_order")
 async def process_special_order_service(callback: CallbackQuery, state: FSMContext):
   service_name = "Особый заказ — Рассчитать стоимость"
-  granted = GRANTED_PROMO_DISCOUNTS.get(callback.from_user.id)
-  promo_code = granted["promo_code"] if granted else None
-  discount_pct = int(granted["discount_pct"]) if granted else 0
   await state.update_data(
       service_name=service_name,
       total_price=0,
       base_price=0,
-      promo_code=promo_code,
-      discount_pct=discount_pct,
   )
   await track_client_step(
       callback.bot,
@@ -4396,23 +3472,12 @@ async def process_service(callback: CallbackQuery, state: FSMContext):
   parts = callback.data.split("_")
   base_price = int(parts[-1])
   service_name = " ".join(parts[1:-1]).replace("_", " ")
-
-  granted = GRANTED_PROMO_DISCOUNTS.get(callback.from_user.id)
-  if granted:
-    promo_code = granted["promo_code"]
-    discount_pct = int(granted["discount_pct"])
-    final_price = _calculate_discounted_price(base_price, discount_pct)
-  else:
-    promo_code = None
-    discount_pct = 0
-    final_price = float(base_price)
+  final_price = float(base_price)
 
   await state.update_data(
       service_name=service_name,
       total_price=final_price,
       base_price=float(base_price),
-      promo_code=promo_code,
-      discount_pct=discount_pct,
   )
   await track_client_step(
       callback.bot,
@@ -4531,10 +3596,7 @@ async def process_submit_special_order(callback: CallbackQuery, state: FSMContex
   keyboard = InlineKeyboardMarkup(
       inline_keyboard=[[InlineKeyboardButton(text="🏠 На главную", callback_data="back_home", style="primary")]]
   )
-  granted = GRANTED_PROMO_DISCOUNTS.get(user.id)
   await state.clear()
-  if granted:
-    await state.update_data(promo_code=granted["promo_code"], discount_pct=int(granted["discount_pct"]))
   await render_step(callback, state, "main.jpg", text, keyboard)
 
 
@@ -4563,13 +3625,7 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
       delayed_abandoned_cart_reminder(callback.bot, user_id, delay_seconds=1200.0)
   )
 
-  if ctx.get("promo_code") and int(ctx.get("discount_pct") or 0) > 0:
-    amount_line = (
-        f"💵 <b>Сумма к оплате: {_format_amount_with_promo(ctx)}</b>\n"
-        f"<i>Промокод <b>{ctx['promo_code']}</b> (-{ctx['discount_pct']}%) применён</i>"
-    )
-  else:
-    amount_line = f"💵 <b>Сумма к оплате: {_format_price(total_price)}$</b>"
+  amount_line = f"💵 <b>Сумма к оплате: {_format_price(total_price)}$</b>"
 
   progress_hdr = format_step_progress(4, 5, "Способ оплаты")
   payment_text = (
@@ -4581,135 +3637,19 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
   await render_step(callback, state, "payment.jpg", payment_text, _build_payment_keyboard())
 
 
-@router.callback_query(F.data == "pay_stars")
-async def process_pay_stars(callback: CallbackQuery, state: FSMContext):
-  """Оплата любого заказа или счёта звёздами Telegram (XTR) без ограничений по сумме."""
-  user = callback.from_user
-  ctx = await _get_payment_context(user.id, state)
-  total_price = float(ctx["total_price"])
-  if total_price <= 0:
-    await callback.answer("❌ Сумма заказа не определена.", show_alert=True)
+@router.callback_query(F.data.startswith("pay_crypto_"))
+async def process_pay_crypto_network(callback: CallbackQuery, state: FSMContext):
+  network = callback.data.removeprefix("pay_crypto_").strip().upper()
+  if network not in {"TON", "TRC20"}:
     return
 
-  stars_amount = usd_to_stars_for_withdrawal(total_price)
-  await state.update_data(payment_method="stars")
-  await track_client_step(
-      callback.bot,
-      user,
-      "payment_method_selected",
-      service_name=ctx["service_name"],
-      price=total_price,
-      target=ctx["target_username"],
-      has_unpaid_active=True,
-  )
-
-  try:
-    await callback.answer()
-  except Exception:
-    pass
-
-  title = str(ctx["service_name"])[:32]
-  description = (
-      f"Сумма к оплате: {stars_amount} ⭐️ ({_format_price(total_price)}$)"
-  )[:255]
-  invoice_payload = f"stars_order:{user.id}:{uuid.uuid4().hex[:10]}"
-
-  try:
-    await callback.bot.send_invoice(
-        chat_id=user.id,
-        title=title,
-        description=description,
-        payload=invoice_payload,
-        currency="XTR",
-        prices=[LabeledPrice(label=f"{stars_amount} ⭐️", amount=stars_amount)],
-    )
-  except Exception as e:
-    logger.error(f"Ошибка выставления счёта в звёздах пользователю {user.id}: {e}")
-    await callback.bot.send_message(
-        chat_id=user.id,
-        text="❌ Не удалось сформировать счёт в звёздах. Попробуйте позже или выберите другой способ оплаты.",
-    )
-
-
-@router.pre_checkout_query()
-async def process_stars_pre_checkout(pre_checkout_query: PreCheckoutQuery):
-  if pre_checkout_query.invoice_payload.startswith("stars_order:"):
-    await pre_checkout_query.answer(ok=True)
-  else:
-    await pre_checkout_query.answer(ok=False, error_message="Некорректный платёж.")
-
-
-@router.message(F.successful_payment)
-async def process_stars_successful_payment(message: Message, state: FSMContext):
-  sp = message.successful_payment
-  if not sp or not sp.invoice_payload.startswith("stars_order:"):
-    return
-
-  user = message.from_user
-  await track_user(user)
-  task = ABANDONED_CHECKOUTS.pop(user.id, None)
-  if task:
-    task.cancel()
-  asyncio.create_task(delete_abandoned_reminder_db(user.id))
-
-  ctx = await _get_payment_context(user.id, state)
-  service_name = ctx["service_name"]
-  total_price = ctx["total_price"]
-  target_username = ctx["target_username"]
-  target_info = f"Цель: {target_username} | Звёзд: {sp.total_amount} ⭐️"
-  status_label = "✅ Оплачено звёздами (XTR)"
-
-  await add_order_to_db(user.id, service_name, total_price, status_label, target_info)
-  await _consume_promo_discount_after_payment(user.id)
-  PENDING_BILLS.pop(user.id, None)
-  asyncio.create_task(delete_pending_bill_db(user.id))
-  await _activate_send_thread(message.bot, user.id, kind="order")
-
-  journey = CLIENT_JOURNEY.get(user.id)
-  if journey is not None:
-    journey["has_unpaid_active"] = False
-    journey["order_status"] = status_label
-
-  notify_ids = {uid for uid in (ADMIN_ID, MANAGER_ID) if uid}
-  order_kb = _staff_paid_order_keyboard(user.id)
-  summary_card = await _build_client_journey_summary(user.id, order_status_override=status_label)
-  for uid in notify_ids:
-    try:
-      await message.bot.send_message(
-          chat_id=uid,
-          text=(
-              f"⭐️ <b>Успешная оплата звёздами (XTR)</b>\n"
-              f"• Списано звёзд: <b>{sp.total_amount} ⭐️</b> (эквивалент вывода: <b>{_format_price(total_price)}$</b>)\n\n"
-              f"{summary_card}\n\n"
-              f"{_staff_commands_cheat_sheet()}"
-          ),
-          reply_markup=order_kb,
-          parse_mode="HTML",
-      )
-    except Exception:
-      pass
-
-  text = "✅ <b>Оплата звёздами подтверждена!</b>\n\nВаша заявка принята в работу."
-  keyboard = InlineKeyboardMarkup(
-      inline_keyboard=[[InlineKeyboardButton(text="🏠 На главную", callback_data="back_home", style="primary")]]
-  )
-  await render_step(message, state, "main.jpg", text, keyboard)
-  await state.clear()
-
-
-@router.callback_query(F.data.startswith("pay_currency_"))
-async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
-  await state.update_data(payment_method="card")
-  curr_code = callback.data.split("_")[2]
-  config = CURRENCY_CONFIG.get(curr_code, {"country": "Россия", "name": "Рубли", "symbol": "₽"})
-  country = config["country"]
-
-  card = get_next_card(country)
-  if not card:
+  wallet = get_next_crypto_wallet(network)
+  if not wallet:
     await callback.answer("Данный способ оплаты сейчас недоступен.", show_alert=True)
     await process_go_to_payment(callback, state)
     return
 
+  await state.update_data(payment_method=f"crypto_{network}")
   ctx = await _get_payment_context(callback.from_user.id, state)
   total_price = ctx["total_price"]
   await track_client_step(
@@ -4720,30 +3660,20 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
       price=total_price,
       target=ctx["target_username"],
       has_unpaid_active=True,
-      country=country,
+      country=network,
   )
-  rate = await get_exchange_rate(curr_code)
-  local_amount = round(total_price * rate)
 
-  progress_hdr = format_step_progress(5, 5, "Перевод по реквизитам")
-  if curr_code == "RUB":
-    text = (
-        f"{progress_hdr}"
-        f"💵 <b>Сумма к оплате: {local_amount:,} {config['symbol']}</b>\n\n"
-        f" <b>Банк:</b> {card['bank']}\n"
-        f" <b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
-        "<i>После перевода нажмите кнопку ниже для отправки квитанции.</i>"
-    )
-  else:
-    note_line = f"Перевод необходимо совершить в валюте <b>{config['name']}</b>."
-    text = (
-        f"{progress_hdr}"
-        f"💵 <b>Сумма к оплате: {local_amount:,} {config['symbol']}</b>\n\n"
-        f" <b>Банк:</b> {card['bank']}\n"
-        f" <b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
-        f"💡 {note_line}\n\n"
-        "<i>После перевода нажмите кнопку ниже для отправки квитанции.</i>"
-    )
+  usdt_amount_str = f"{_format_price(total_price)} USDT"
+  progress_hdr = format_step_progress(5, 5, f"Оплата в крипте ({network})")
+  text = (
+      f"{progress_hdr}"
+      f"💎 <b>ОПЛАТА В КРИПТЕ ({network})</b>\n\n"
+      f"💵 <b>Сумма к оплате: {usdt_amount_str}</b>\n\n"
+      f"<b>Монета:</b> {wallet['coin']}\n"
+      f"<b>Сеть:</b> {wallet['network']}\n"
+      f"<b>Реквизиты:</b> <code>{wallet['address']}</code>\n\n"
+      "<i>После перевода нажмите кнопку ниже для отправки квитанции.</i>"
+  )
   keyboard = InlineKeyboardMarkup(
       inline_keyboard=[
           [InlineKeyboardButton(text="✅ Прикрепить чек", callback_data="ask_for_receipt", style="primary")],
@@ -4751,35 +3681,6 @@ async def process_pay_currency(callback: CallbackQuery, state: FSMContext):
       ]
   )
   await render_step(callback, state, "money.jpg", text, keyboard)
-
-
-@router.callback_query(F.data == "payment_help_manager")
-async def process_payment_help_manager(callback: CallbackQuery):
-  user = callback.from_user
-  await track_client_step(
-      callback.bot,
-      user,
-      (CLIENT_JOURNEY.get(user.id) or {}).get("step") or "payment_menu",
-      problem_kind="payment",
-      problem_query="Проблема / запрос помощи с оплатой",
-      has_unpaid_active=True,
-  )
-  await _activate_send_thread(callback.bot, user.id, kind="payment")
-  user_badge = _format_user_badge(user.id, user.username)
-  journey_summary = await _build_client_journey_summary(user.id)
-  help_text = (
-      f"🚨 <b>Проблема / запрос помощи с оплатой</b>\n\n"
-      f"• Клиент: {user_badge}\n\n"
-      f"{journey_summary}\n\n"
-      f"{_staff_commands_cheat_sheet()}"
-  )
-  kb = _staff_payment_help_keyboard(user.id)
-  for uid in _get_staff_notify_ids():
-    try:
-      await callback.bot.send_message(chat_id=uid, text=help_text, reply_markup=kb, parse_mode="HTML")
-    except Exception:
-      pass
-  await callback.answer("✅ Менеджер уведомлен, скоро свяжется с вами.", show_alert=True)
 
 
 @router.callback_query(F.data == "pay_cryptobot")
@@ -4842,7 +3743,6 @@ async def process_cryptobot_check(callback: CallbackQuery, state: FSMContext):
   target_info = f"Цель: {target_username}"
 
   await add_order_to_db(user.id, service_name, total_price, "✅ Оплачено через CryptoBot", target_info)
-  await _consume_promo_discount_after_payment(user.id)
   PENDING_BILLS.pop(user.id, None)
   asyncio.create_task(delete_pending_bill_db(user.id))
   await _activate_send_thread(callback.bot, user.id, kind="order")
@@ -4914,7 +3814,6 @@ async def process_receipt_photo(message: Message, state: FSMContext):
   target_info = f"Цель: {target_username}"
 
   await add_order_to_db(user.id, service_name, total_price, "⏳ Ожидает проверки чека", target_info)
-  await _consume_promo_discount_after_payment(user.id)
   PENDING_BILLS.pop(user.id, None)
   asyncio.create_task(delete_pending_bill_db(user.id))
   await _activate_send_thread(message.bot, user.id, kind="order")
@@ -4966,7 +3865,6 @@ async def process_receipt_document(message: Message, state: FSMContext):
   target_info = f"Цель: {target_username}"
 
   await add_order_to_db(user.id, service_name, total_price, "⏳ Ожидает проверки чека", target_info)
-  await _consume_promo_discount_after_payment(user.id)
   PENDING_BILLS.pop(user.id, None)
   asyncio.create_task(delete_pending_bill_db(user.id))
   await _activate_send_thread(message.bot, user.id, kind="order")
@@ -5004,11 +3902,6 @@ async def process_receipt_document(message: Message, state: FSMContext):
 
 
 # === ЗАЩИТНЫЕ (FALLBACK) ХЕНДЛЕРЫ ===
-@router.message(OrderForm.promocode)
-async def fallback_promocode(message: Message):
-  await message.reply("⚠️ Пожалуйста, отправьте промокод одним словом в текстовом сообщении.")
-
-
 @router.message(OrderForm.target_username)
 async def fallback_target_username(message: Message):
   await message.reply("⚠️ Пожалуйста, отправьте текстовое сообщение с описанием задачи.")
@@ -5077,7 +3970,6 @@ async def main():
             allowed_updates=[
                 "message",
                 "callback_query",
-                "pre_checkout_query",
             ],
         )
       except Exception as e:
