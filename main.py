@@ -1690,7 +1690,7 @@ def _build_payment_keyboard() -> InlineKeyboardMarkup:
   if has_active_crypto_wallet("TON"):
     rows.append([InlineKeyboardButton(text="💎 USDT TON", callback_data="pay_crypto_TON", style="primary")])
   if has_active_crypto_wallet("TRC20"):
-    rows.append([InlineKeyboardButton(text="💎 USDT TRC20", callback_data="pay_crypto_TRC20", style="primary")])
+    rows.append([InlineKeyboardButton(text="🌐 USDT TRC20", callback_data="pay_crypto_TRC20", style="primary")])
 
   rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_from_payment", style="danger")])
 
