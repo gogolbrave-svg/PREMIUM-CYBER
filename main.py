@@ -3664,10 +3664,10 @@ async def process_pay_crypto_network(callback: CallbackQuery, state: FSMContext)
   )
 
   usdt_amount_str = f"{_format_price(total_price)} USDT"
-  progress_hdr = format_step_progress(5, 5, f"Оплата в крипте ({network})")
+  bar = "▰" * 14
   text = (
-      f"{progress_hdr}"
-      f"💎 <b>ОПЛАТА В КРИПТЕ ({network})</b>\n\n"
+      f"❖ <b>ЭТАП 05 / 05 · ОПЛАТА В КРИПТЕ (USDT {network})</b>\n"
+      f"{bar} <b>100%</b>\n\n"
       f"💵 <b>Сумма к оплате: {usdt_amount_str}</b>\n\n"
       f"<b>Монета:</b> {wallet['coin']}\n"
       f"<b>Сеть:</b> {wallet['network']}\n"
@@ -3982,3 +3982,4 @@ async def main():
 
 if __name__ == "__main__":
   asyncio.run(main())
+```[cite: 1, 2]
