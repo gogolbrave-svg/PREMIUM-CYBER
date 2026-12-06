@@ -108,6 +108,7 @@ CRYPTO_WALLETS = []
 CRYPTO_POINTERS = {}
 BANNER_CACHE = {}
 PENDING_BILLS = {}
+LOCKED_ORDER_AMOUNTS = {}
 
 # Активные треды / обращения и отслеживание шагов клиентов
 ACTIVE_SEND_THREADS = {}
@@ -433,13 +434,17 @@ async def load_persistent_state(bot: Bot | None = None):
 
       b_rows = await conn.fetch("SELECT user_id, service_name, total_price, target_username FROM pending_bills")
       PENDING_BILLS.clear()
+      LOCKED_ORDER_AMOUNTS.clear()
       for r in b_rows:
-        PENDING_BILLS[int(r["user_id"])] = {
+        uid_int = int(r["user_id"])
+        entry = {
             "service_name": r["service_name"],
             "total_price": float(r["total_price"]),
             "base_price": float(r["total_price"]),
             "target_username": r["target_username"],
         }
+        PENDING_BILLS[uid_int] = dict(entry)
+        LOCKED_ORDER_AMOUNTS[uid_int] = dict(entry)
 
       rem_rows = await conn.fetch("SELECT user_id, remind_at FROM abandoned_reminders")
       reminders_data = [(int(r["user_id"]), r["remind_at"]) for r in rem_rows]
@@ -461,6 +466,9 @@ async def load_persistent_state(bot: Bot | None = None):
     CRYPTO_WALLETS.extend(local_wallets)
     PENDING_BILLS.clear()
     PENDING_BILLS.update(local_bills)
+    LOCKED_ORDER_AMOUNTS.clear()
+    for uid_int, entry in local_bills.items():
+      LOCKED_ORDER_AMOUNTS[uid_int] = dict(entry)
 
   if bot:
     now = datetime.datetime.now()
@@ -899,6 +907,7 @@ async def _purge_user_active_processes(bot: Bot, user_id: int):
       thread["task"].cancel()
 
   PENDING_BILLS.pop(user_id, None)
+  LOCKED_ORDER_AMOUNTS.pop(user_id, None)
   await delete_pending_bill_db(user_id)
 
   for key in [k for k in CLOSED_TICKETS if k[0] == user_id]:
@@ -976,6 +985,30 @@ async def delete_pending_bill_db(user_id: int):
   else:
     async with _DB_WRITE_LOCK:
       await _run_db_sync(_delete_pending_bill_sqlite_sync, user_id)
+
+
+async def _lock_order_amount_for_user(
+    user_id: int,
+    total_price: float | int,
+    base_price: float | int | None = None,
+    service_name: str | None = None,
+    target_username: str | None = None,
+):
+  """Фиксирует сумму заказа пользователя, чтобы она не сбрасывалась при перезапуске или поддержке."""
+  uid = int(user_id)
+  amount_val = float(total_price)
+  existing = LOCKED_ORDER_AMOUNTS.get(uid) or {}
+  locked_entry = {
+      "service_name": service_name or existing.get("service_name") or "Особый заказ",
+      "total_price": amount_val if amount_val > 0 else float(existing.get("total_price") or amount_val),
+      "base_price": float(base_price) if base_price is not None else float(existing.get("base_price") or amount_val),
+      "target_username": target_username or existing.get("target_username") or "По счету менеджера",
+  }
+  if amount_val <= 0 and existing.get("total_price"):
+    locked_entry["total_price"] = float(existing["total_price"])
+  LOCKED_ORDER_AMOUNTS[uid] = locked_entry
+  PENDING_BILLS[uid] = dict(locked_entry)
+  asyncio.create_task(save_pending_bill_db(uid, locked_entry))
 
 
 def _add_crypto_wallet_sqlite_sync(address: str, coin: str, network: str):
@@ -1200,6 +1233,16 @@ async def track_client_step(
   if rank >= STEP_RANK["summary"]:
     unpaid_flag = True
 
+  locked_entry = LOCKED_ORDER_AMOUNTS.get(uid) or {}
+  if price is not None and float(price) > 0:
+    resolved_price = float(price)
+  elif locked_entry.get("total_price"):
+    resolved_price = float(locked_entry["total_price"])
+  elif price is not None:
+    resolved_price = float(price)
+  else:
+    resolved_price = prev.get("price", 0)
+
   CLIENT_JOURNEY[uid] = {
       "user_id": uid,
       "username": user.username or prev.get("username") or USER_MAPPING.get(uid),
@@ -1212,9 +1255,9 @@ async def track_client_step(
       "max_step": max_step_key,
       "max_step_label": STEP_LABELS.get(max_step_key, max_step_key),
       "step_rank": max_rank,
-      "service_name": service_name if service_name is not None else prev.get("service_name", "—"),
-      "price": price if price is not None else prev.get("price", 0),
-      "target": target if target is not None else prev.get("target", "—"),
+      "service_name": service_name if service_name is not None else (locked_entry.get("service_name") or prev.get("service_name", "—")),
+      "price": resolved_price,
+      "target": target if target is not None else (locked_entry.get("target_username") or prev.get("target", "—")),
       "special_details": special_details if special_details is not None else prev.get("special_details", "—"),
       "order_status": order_status if order_status is not None else prev.get("order_status", "Не оформлен"),
       "problem_kind": problem_kind if problem_kind is not None else prev.get("problem_kind"),
@@ -1238,7 +1281,7 @@ def _get_journey_order_stats_sqlite_sync(user_id: int) -> tuple[int, str | None]
 
 async def _build_client_journey_summary(user_id: int, order_status_override: str | None = None) -> str:
   j = CLIENT_JOURNEY.get(user_id) or {}
-  pending_bill = PENDING_BILLS.get(user_id)
+  pending_bill = PENDING_BILLS.get(user_id) or LOCKED_ORDER_AMOUNTS.get(user_id)
   orders_count = 0
   last_order_status = None
   try:
@@ -1472,7 +1515,8 @@ async def _issue_bill_to_client(
       "base_price": final_amount,
       "target_username": prev_target,
   }
-  PENDING_BILLS[target_user_id] = bill_obj
+  PENDING_BILLS[target_user_id] = dict(bill_obj)
+  LOCKED_ORDER_AMOUNTS[target_user_id] = dict(bill_obj)
   asyncio.create_task(save_pending_bill_db(target_user_id, bill_obj))
   await _activate_send_thread(bot, target_user_id, kind="bill")
 
@@ -1552,20 +1596,49 @@ def _build_catalog_keyboard() -> InlineKeyboardMarkup:
 
 async def _get_payment_context(user_id: int, state: FSMContext) -> dict:
   data = await state.get_data()
-  bill = PENDING_BILLS.get(user_id, {})
+  bill = PENDING_BILLS.get(user_id) or {}
+  locked = LOCKED_ORDER_AMOUNTS.get(user_id) or {}
+  journey = CLIENT_JOURNEY.get(user_id) or {}
 
   raw_price = data.get("total_price")
+  if raw_price is None or (float(raw_price) <= 0 and (bill.get("total_price") or locked.get("total_price"))):
+    raw_price = bill.get("total_price")
+  if raw_price is None or (float(raw_price) <= 0 and locked.get("total_price")):
+    raw_price = locked.get("total_price")
   if raw_price is None:
-    raw_price = bill.get("total_price", 60)
+    raw_price = journey.get("price")
+  if raw_price is None:
+    raw_price = 60
 
   base_price = data.get("base_price")
   if base_price is None:
-    base_price = bill.get("base_price", raw_price)
+    base_price = bill.get("base_price") if bill.get("base_price") is not None else locked.get("base_price", raw_price)
 
   final_price = float(raw_price)
-  service_name = data.get("service_name") or bill.get("service_name") or "Особый заказ"
-  target_username = data.get("target_username") or bill.get("target_username") or "По счету менеджера"
+  service_name = (
+      data.get("service_name")
+      or bill.get("service_name")
+      or locked.get("service_name")
+      or (journey.get("service_name") if journey.get("service_name") and journey.get("service_name") != "—" else None)
+      or "Особый заказ"
+  )
+  target_username = (
+      data.get("target_username")
+      or bill.get("target_username")
+      or locked.get("target_username")
+      or (journey.get("target") if journey.get("target") and journey.get("target") != "—" else None)
+      or "По счету менеджера"
+  )
   payment_method = data.get("payment_method") or "crypto"
+
+  if final_price > 0:
+    await state.update_data(
+        total_price=final_price,
+        base_price=float(base_price),
+        service_name=service_name,
+        target_username=target_username,
+    )
+
   return {
       "total_price": final_price,
       "base_price": float(base_price),
@@ -1924,9 +1997,12 @@ async def show_main_menu(event: Message | CallbackQuery, state: FSMContext):
 # === ВСПОМОГАТЕЛЬНЫЙ РЕНДЕР ШАГОВ ОФОРМЛЕНИЯ ЗАКАЗА С СОХРАНЕНИЕМ ДАННЫХ ===
 async def _render_target_step(event: Message | CallbackQuery, state: FSMContext):
   data = await state.get_data()
+  locked = LOCKED_ORDER_AMOUNTS.get(event.from_user.id) or {}
   price = data.get("base_price") if data.get("base_price") is not None else data.get("total_price", 0)
-  service_name = data.get("service_name") or "Услуга"
-  saved_target = data.get("target_username")
+  if not price and locked.get("total_price"):
+    price = locked.get("total_price")
+  service_name = data.get("service_name") or locked.get("service_name") or "Услуга"
+  saved_target = data.get("target_username") or locked.get("target_username")
   saved_special = data.get("special_task")
 
   if not price:
@@ -2017,8 +2093,8 @@ async def _render_summary_step(event: Message | CallbackQuery, state: FSMContext
   summary_text = (
       f"{progress_hdr}"
       "✨ <b>Сводка заказа:</b>\n\n"
-      f"• Услуга: <b>{updated_data.get('service_name')}</b>\n"
-      f"{get_order_details_text(updated_data)}"
+      f"• Услуга: <b>{updated_data.get('service_name') or ctx['service_name']}</b>\n"
+      f"{get_order_details_text({'target_username': updated_data.get('target_username') or ctx['target_username']})}"
       f"💵 <b>Сумма к оплате: <b>{_format_price(ctx['total_price'])}$</b></b>"
   )
   keyboard = InlineKeyboardMarkup(
@@ -3479,6 +3555,12 @@ async def process_service(callback: CallbackQuery, state: FSMContext):
       total_price=final_price,
       base_price=float(base_price),
   )
+  await _lock_order_amount_for_user(
+      callback.from_user.id,
+      total_price=final_price,
+      base_price=float(base_price),
+      service_name=service_name,
+  )
   await track_client_step(
       callback.bot,
       callback.from_user,
@@ -3518,6 +3600,13 @@ async def process_target_username(message: Message, state: FSMContext):
   await state.update_data(target_username=target_val)
   updated_data = await state.get_data()
   ctx = await _get_payment_context(message.from_user.id, state)
+  await _lock_order_amount_for_user(
+      message.from_user.id,
+      total_price=ctx["total_price"],
+      base_price=ctx["base_price"],
+      service_name=updated_data.get("service_name") or ctx["service_name"],
+      target_username=target_val,
+  )
   await track_client_step(
       message.bot,
       message.from_user,
@@ -3605,6 +3694,13 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
   user_id = callback.from_user.id
   ctx = await _get_payment_context(user_id, state)
   total_price = ctx["total_price"]
+  await _lock_order_amount_for_user(
+      user_id,
+      total_price=total_price,
+      base_price=ctx["base_price"],
+      service_name=ctx["service_name"],
+      target_username=ctx["target_username"],
+  )
   await track_client_step(
       callback.bot,
       callback.from_user,
@@ -3744,6 +3840,7 @@ async def process_cryptobot_check(callback: CallbackQuery, state: FSMContext):
 
   await add_order_to_db(user.id, service_name, total_price, "✅ Оплачено через CryptoBot", target_info)
   PENDING_BILLS.pop(user.id, None)
+  LOCKED_ORDER_AMOUNTS.pop(user.id, None)
   asyncio.create_task(delete_pending_bill_db(user.id))
   await _activate_send_thread(callback.bot, user.id, kind="order")
 
@@ -3815,6 +3912,7 @@ async def process_receipt_photo(message: Message, state: FSMContext):
 
   await add_order_to_db(user.id, service_name, total_price, "⏳ Ожидает проверки чека", target_info)
   PENDING_BILLS.pop(user.id, None)
+  LOCKED_ORDER_AMOUNTS.pop(user.id, None)
   asyncio.create_task(delete_pending_bill_db(user.id))
   await _activate_send_thread(message.bot, user.id, kind="order")
 
@@ -3866,6 +3964,7 @@ async def process_receipt_document(message: Message, state: FSMContext):
 
   await add_order_to_db(user.id, service_name, total_price, "⏳ Ожидает проверки чека", target_info)
   PENDING_BILLS.pop(user.id, None)
+  LOCKED_ORDER_AMOUNTS.pop(user.id, None)
   asyncio.create_task(delete_pending_bill_db(user.id))
   await _activate_send_thread(message.bot, user.id, kind="order")
 
