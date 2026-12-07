@@ -3160,8 +3160,8 @@ async def scheduled_broadcast(bot: Bot):
               "декабря",
           ]
           text = (
-              "✨ <b>Специальное предложение - 20%</b>\n\n"
-              f"Специальное предложение - 20% действует до <b>{target_date.day} {months_ru[target_date.month]}</b>.\n\n"
+              "✨ <b>Специальное предложение</b>\n\n"
+              f"Действует персональная скидка -20% до <b>{target_date.day} {months_ru[target_date.month]}</b>.\n\n"
               "Ждем вас в боте 👇"
           )
           keyboard = InlineKeyboardMarkup(
