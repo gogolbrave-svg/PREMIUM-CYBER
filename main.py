@@ -3769,7 +3769,7 @@ async def process_pay_stars(callback: CallbackQuery, state: FSMContext):
   text = (
       f"{progress_hdr}"
       f"💵 <b>Сумма к оплате: {stars_amount} ⭐</b>\n\n"
-      "Оплатите счёт в Telegram Stars по счету ниже. После успешной оплаты заказ автоматически перейдёт в обработку."
+      "Оплатите счёт в Telegram Stars. После успешной оплаты заказ автоматически перейдёт в обработку."
   )
   keyboard = InlineKeyboardMarkup(
       inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="go_to_payment", style="danger")]]
