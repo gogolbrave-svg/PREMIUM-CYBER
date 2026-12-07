@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import logging
+import math
 import os
 import random
 import re
@@ -17,7 +18,9 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    LabeledPrice,
     Message,
+    PreCheckoutQuery,
 )
 from aiohttp import ClientSession, ClientTimeout, web
 from dotenv import load_dotenv
@@ -35,6 +38,7 @@ ADMIN_ID_env = os.getenv("ADMIN_ID")
 ADMIN_ID = int(ADMIN_ID_env) if ADMIN_ID_env and ADMIN_ID_env.isdigit() else 0
 MANAGER_ID_env = os.getenv("MANAGER_ID")
 MANAGER_ID = int(MANAGER_ID_env) if MANAGER_ID_env and MANAGER_ID_env.isdigit() else 0
+STARS_PAYOUT_USD_RATE = float(os.getenv("STARS_PAYOUT_USD_RATE", "0.013"))
 
 if not BOT_TOKEN:
   raise ValueError("❌ BOT_TOKEN не найден!")
@@ -74,6 +78,14 @@ def format_step_progress(step: int, total: int, title: str) -> str:
       f"<code>{bar}</code> <b>{pct}%</b>\n"
       f"\u00a0\n"
   )
+
+
+def calculate_stars_for_usd(amount_usd: float) -> int:
+  """Рассчитывает количество звёзд так, чтобы чистый вывод равнялся заданной сумме в USD."""
+  if amount_usd <= 0:
+    return 1
+  rate = STARS_PAYOUT_USD_RATE if STARS_PAYOUT_USD_RATE > 0 else 0.013
+  return max(1, math.ceil(float(amount_usd) / rate))
 
 
 class OrderForm(StatesGroup):
@@ -1685,6 +1697,7 @@ def get_next_crypto_wallet(network: str) -> dict | None:
 
 def _build_payment_keyboard() -> InlineKeyboardMarkup:
   rows: list[list[InlineKeyboardButton]] = [
+      [InlineKeyboardButton(text="⭐ Оплата звёздами", callback_data="pay_stars", style="primary")],
       [InlineKeyboardButton(text="🤖 CryptoBot", callback_data="pay_cryptobot", style="primary")],
   ]
   if has_active_crypto_wallet("TON"):
@@ -3733,6 +3746,107 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
   await render_step(callback, state, "payment.jpg", payment_text, _build_payment_keyboard())
 
 
+@router.callback_query(F.data == "pay_stars")
+async def process_pay_stars(callback: CallbackQuery, state: FSMContext):
+  ctx = await _get_payment_context(callback.from_user.id, state)
+  total_price = ctx["total_price"]
+  service_name = ctx["service_name"]
+  stars_amount = calculate_stars_for_usd(total_price)
+
+  await state.update_data(payment_method="stars", stars_amount=stars_amount)
+  await track_client_step(
+      callback.bot,
+      callback.from_user,
+      "payment_method_selected",
+      service_name=service_name,
+      price=total_price,
+      target=ctx["target_username"],
+      has_unpaid_active=True,
+      country="STARS",
+  )
+
+  progress_hdr = format_step_progress(5, 5, "Оплата в Telegram Stars")
+  text = (
+      f"{progress_hdr}"
+      f"💵 <b>Сумма к оплате: {stars_amount} ⭐</b>\n\n"
+      "Оплатите счёт в Telegram Stars по инвойсу ниже. После успешной оплаты заказ автоматически перейдёт в обработку."
+  )
+  keyboard = InlineKeyboardMarkup(
+      inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="go_to_payment", style="danger")]]
+  )
+  await render_step(callback, state, "money.jpg", text, keyboard)
+
+  try:
+    await callback.bot.send_invoice(
+        chat_id=callback.message.chat.id,
+        title=service_name[:32],
+        description=f"Оплата заказа: {service_name} ({_format_price(total_price)}$)",
+        payload=f"order_stars:{callback.from_user.id}:{total_price}:{stars_amount}",
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label=service_name[:64], amount=stars_amount)],
+    )
+  except Exception as e:
+    logger.error(f"Ошибка отправки Stars инвойса: {e}")
+    await callback.message.reply("❌ Не удалось выставить инвойс в Telegram Stars. Попробуйте позже или выберите другой способ.")
+
+
+@router.pre_checkout_query()
+async def process_stars_pre_checkout(pre_checkout_query: PreCheckoutQuery):
+  await pre_checkout_query.answer(ok=True)
+
+
+@router.message(F.successful_payment)
+async def process_stars_successful_payment(message: Message, state: FSMContext):
+  user = message.from_user
+  task = ABANDONED_CHECKOUTS.pop(user.id, None)
+  if task:
+    task.cancel()
+  asyncio.create_task(delete_abandoned_reminder_db(user.id))
+
+  ctx = await _get_payment_context(user.id, state)
+  service_name = ctx["service_name"]
+  total_price = ctx["total_price"]
+  target_username = ctx["target_username"]
+  target_info = f"Цель: {target_username}"
+
+  await add_order_to_db(user.id, service_name, total_price, "✅ Оплачено в Telegram Stars", target_info)
+  PENDING_BILLS.pop(user.id, None)
+  LOCKED_ORDER_AMOUNTS.pop(user.id, None)
+  asyncio.create_task(delete_pending_bill_db(user.id))
+  await _activate_send_thread(message.bot, user.id, kind="order")
+
+  journey = CLIENT_JOURNEY.get(user.id)
+  if journey is not None:
+    journey["has_unpaid_active"] = False
+    journey["order_status"] = "✅ Оплачено в Telegram Stars"
+
+  notify_ids = {uid for uid in (ADMIN_ID, MANAGER_ID) if uid}
+  order_kb = _staff_paid_order_keyboard(user.id)
+  summary_card = await _build_client_journey_summary(user.id, order_status_override="✅ Оплачено в Telegram Stars")
+  for uid in notify_ids:
+    try:
+      await message.bot.send_message(
+          chat_id=uid,
+          text=(
+              f"⭐ <b>Успешная оплата в Telegram Stars</b>\n\n"
+              f"{summary_card}\n\n"
+              f"{_staff_commands_cheat_sheet()}"
+          ),
+          reply_markup=order_kb,
+          parse_mode="HTML",
+      )
+    except Exception:
+      pass
+
+  text = "✅ <b>Оплата подтверждена!</b>\n\nВаша заявка принята в работу."
+  keyboard = InlineKeyboardMarkup(
+      inline_keyboard=[[InlineKeyboardButton(text="🏠 На главную", callback_data="back_home", style="primary")]]
+  )
+  await render_step(message, state, "main.jpg", text, keyboard)
+  await state.clear()
+
+
 @router.callback_query(F.data.startswith("pay_crypto_"))
 async def process_pay_crypto_network(callback: CallbackQuery, state: FSMContext):
   network = callback.data.removeprefix("pay_crypto_").strip().upper()
@@ -4069,6 +4183,7 @@ async def main():
             allowed_updates=[
                 "message",
                 "callback_query",
+                "pre_checkout_query",
             ],
         )
       except Exception as e:
