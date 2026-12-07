@@ -38,7 +38,7 @@ ADMIN_ID_env = os.getenv("ADMIN_ID")
 ADMIN_ID = int(ADMIN_ID_env) if ADMIN_ID_env and ADMIN_ID_env.isdigit() else 0
 MANAGER_ID_env = os.getenv("MANAGER_ID")
 MANAGER_ID = int(MANAGER_ID_env) if MANAGER_ID_env and MANAGER_ID_env.isdigit() else 0
-STARS_PAYOUT_USD_RATE = float(os.getenv("STARS_PAYOUT_USD_RATE", "0.013"))
+STARS_PAYOUT_USD_RATE = float(os.getenv("STARS_PAYOUT_USD_RATE", "0.024"))
 
 if not BOT_TOKEN:
   raise ValueError("❌ BOT_TOKEN не найден!")
@@ -84,7 +84,7 @@ def calculate_stars_for_usd(amount_usd: float) -> int:
   """Рассчитывает количество звёзд так, чтобы чистый вывод равнялся заданной сумме в USD."""
   if amount_usd <= 0:
     return 1
-  rate = STARS_PAYOUT_USD_RATE if STARS_PAYOUT_USD_RATE > 0 else 0.013
+  rate = STARS_PAYOUT_USD_RATE if STARS_PAYOUT_USD_RATE > 0 else 0.024
   return max(1, math.ceil(float(amount_usd) / rate))
 
 
