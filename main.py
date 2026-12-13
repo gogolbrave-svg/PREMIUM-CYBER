@@ -56,11 +56,11 @@ _BANNER_PREHEAT_LOCK = asyncio.Lock()
 
 # Поддерживаемые валюты для оплаты картой: (код, символ, название, резервный курс к 1 USD)
 CARD_CURRENCIES: dict[str, tuple[str, str, str, float]] = {
-    "RUB": ("₽", "РУБ", "Российский рубль", 82.97),
-    "UAH": ("грн", "ГРН", "Украинская гривна", 45.21),
+    "RUB": ("₽", "РУБЛИ", "Российский рубль", 82.97),
+    "UAH": ("грн", "ГРИВНЫ", "Украинская гривна", 45.21),
     "KZT": ("₸", "ТЕНГЕ", "Казахстанский тенге", 470.41),
     "MDL": ("лей", "ЛЕИ", "Молдавский лей", 18.60),
-    "UZS": ("сум", "СУМ", "Узбекский сум", 12138.78),
+    "UZS": ("сум", "СУМЫ", "Узбекский сум", 12138.78),
     "GEL": ("₾", "ЛАРИ", "Грузинский лари", 2.60),
 }
 
@@ -1618,15 +1618,15 @@ def _build_card_currency_keyboard() -> InlineKeyboardMarkup:
   return InlineKeyboardMarkup(
       inline_keyboard=[
           [
-              InlineKeyboardButton(text="РУБ", callback_data="card_curr_RUB", style="primary"),
-              InlineKeyboardButton(text="ГРН", callback_data="card_curr_UAH", style="primary"),
+              InlineKeyboardButton(text="РУБЛИ", callback_data="card_curr_RUB", style="primary"),
+              InlineKeyboardButton(text="ГРИВНЫ", callback_data="card_curr_UAH", style="primary"),
           ],
           [
               InlineKeyboardButton(text="ТЕНГЕ", callback_data="card_curr_KZT", style="primary"),
               InlineKeyboardButton(text="ЛЕИ", callback_data="card_curr_MDL", style="primary"),
           ],
           [
-              InlineKeyboardButton(text="СУМ", callback_data="card_curr_UZS", style="primary"),
+              InlineKeyboardButton(text="СУМЫ", callback_data="card_curr_UZS", style="primary"),
               InlineKeyboardButton(text="ЛАРИ", callback_data="card_curr_GEL", style="primary"),
           ],
           [InlineKeyboardButton(text="⬅️ Назад", callback_data="go_to_payment", style="danger")],
