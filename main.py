@@ -1600,13 +1600,13 @@ def _parse_card_bill_input(raw_text: str) -> tuple[str, str, str] | None:
 def _build_catalog_keyboard() -> InlineKeyboardMarkup:
   return InlineKeyboardMarkup(
       inline_keyboard=[
-          [InlineKeyboardButton(text="🔍 Доксинг — 50$", callback_data="srv_Доксинг_50", style="primary")],
-          [InlineKeyboardButton(text="💣 Снос Telegram аккаунта — 100$", callback_data="srv_Снос_Telegram_аккаунта_100", style="danger")],
-          [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 150$", callback_data="srv_DDos-атака_сайта_150", style="danger")],
-          [InlineKeyboardButton(text="📸 Взлом Instagram — 200$", callback_data="srv_Взлом_Instagram_200", style="primary")],
-          [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 300$", callback_data="srv_Взлом_Telegram_аккаунта_300", style="danger")],
-          [InlineKeyboardButton(text="💣 Снос TG канала или бота — 650$", callback_data="srv_Снос_TG_канала_или_бота_650", style="primary")],
-          [InlineKeyboardButton(text="🌐 Снос сайта — 1000$", callback_data="srv_Снос_сайта_1000", style="danger")],
+          [InlineKeyboardButton(text="🔍 Доксинг — 20$", callback_data="srv_Доксинг_20", style="primary")],
+          [InlineKeyboardButton(text="💣 Снос Telegram аккаунта — 50$", callback_data="srv_Снос_Telegram_аккаунта_50", style="danger")],
+          [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 80$", callback_data="srv_DDos-атака_сайта_80", style="danger")],
+          [InlineKeyboardButton(text="📸 Взлом Instagram — 120$", callback_data="srv_Взлом_Instagram_120", style="primary")],
+          [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 150$", callback_data="srv_Взлом_Telegram_аккаунта_150", style="danger")],
+          [InlineKeyboardButton(text="💣 Снос TG канала или бота — 200$", callback_data="srv_Снос_TG_канала_или_бота_200", style="primary")],
+          [InlineKeyboardButton(text="🌐 Снос сайта — 300$", callback_data="srv_Снос_сайта_300", style="danger")],
           [InlineKeyboardButton(text="🛠 Особый заказ — Рассчитать стоимость", callback_data="srv_special_order", style="primary")],
           [InlineKeyboardButton(text="📖 О услугах", url="https://telegra.ph/Podrobnyj-gajd-po-uslugam-i-oformleniyu-zakaza-11-20-2")],
           [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_home", style="danger")],
