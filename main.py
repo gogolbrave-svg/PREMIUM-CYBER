@@ -1608,7 +1608,6 @@ def _build_catalog_keyboard() -> InlineKeyboardMarkup:
           [InlineKeyboardButton(text="💣 Снос TG канала или бота — 200$", callback_data="srv_Снос_TG_канала_или_бота_200", style="primary")],
           [InlineKeyboardButton(text="🌐 Снос сайта — 300$", callback_data="srv_Снос_сайта_300", style="danger")],
           [InlineKeyboardButton(text="🛠 Особый заказ — Рассчитать стоимость", callback_data="srv_special_order", style="primary")],
-          [InlineKeyboardButton(text="📖 О услугах", url="https://telegra.ph/Podrobnyj-gajd-po-uslugam-i-oformleniyu-zakaza-11-20-2")],
           [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_home", style="danger")],
       ]
   )
@@ -2496,6 +2495,7 @@ async def process_staff_card_bill(message: Message, state: FSMContext):
   )
 
   try:
+    await message.bot.send_message(chat_id=client_int_id, text="✅")
     await _deliver_to_client_safely(
         message.bot,
         target_user_id=client_int_id,
@@ -3703,6 +3703,9 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "pay_card")
 async def process_pay_card_select_currency(callback: CallbackQuery, state: FSMContext):
+  loader_msg = await callback.bot.send_message(chat_id=callback.message.chat.id, text="⏳")
+  await state.update_data(card_loader_msg_id=loader_msg.message_id)
+
   ctx = await _get_payment_context(callback.from_user.id, state)
   total_price = ctx["total_price"]
   await state.update_data(payment_method="card")
