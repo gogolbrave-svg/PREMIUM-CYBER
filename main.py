@@ -3781,9 +3781,7 @@ async def process_card_currency_chosen(callback: CallbackQuery, state: FSMContex
   )
   client_kb = InlineKeyboardMarkup(
       inline_keyboard=[
-          [InlineKeyboardButton(text="✅ Прикрепить чек", callback_data="ask_for_receipt", style="primary")],
-          [InlineKeyboardButton(text="💬 Написать менеджеру", callback_data=f"client_reply_mgr_{user.id}", style="primary")],
-          [InlineKeyboardButton(text="⬅️ Выбрать другую валюту", callback_data="pay_card", style="danger")],
+          [InlineKeyboardButton(text="⬅️ Назад к выбору оплаты", callback_data="go_to_payment", style="danger")],
       ]
   )
   await render_step(callback, state, "money.jpg", client_text, client_kb)
