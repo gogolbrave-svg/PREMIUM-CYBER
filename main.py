@@ -3703,9 +3703,6 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "pay_card")
 async def process_pay_card_select_currency(callback: CallbackQuery, state: FSMContext):
-  loader_msg = await callback.bot.send_message(chat_id=callback.message.chat.id, text="⏳")
-  await state.update_data(card_loader_msg_id=loader_msg.message_id)
-
   ctx = await _get_payment_context(callback.from_user.id, state)
   total_price = ctx["total_price"]
   await state.update_data(payment_method="card")
@@ -3788,6 +3785,7 @@ async def process_card_currency_chosen(callback: CallbackQuery, state: FSMContex
       ]
   )
   await render_step(callback, state, "money.jpg", client_text, client_kb)
+  await callback.bot.send_message(chat_id=callback.message.chat.id, text="⏳")
 
   user_badge = _format_user_badge(user.id, user.username)
   journey_summary = await _build_client_journey_summary(user.id, order_status_override="⏳ Запрошены реквизиты картой")
