@@ -2484,7 +2484,7 @@ async def process_staff_card_bill(message: Message, state: FSMContext):
       f"• Сумма: <b>{amount_str}</b>\n"
       f"• Банк: <b>{bank_str}</b>\n"
       f"• Реквизиты: <code>{requisites_str}</code>\n\n"
-      "⏳ <b>Перевод нужно сделать в течение 10 минут.</b>\n"
+      "⏳ <b>Перевод нужно сделать в течение 15 минут.</b>\n"
       "После оплаты нажмите кнопку ниже и прикрепите чек (скриншот или файл квитанции)."
   )
   client_kb = InlineKeyboardMarkup(
