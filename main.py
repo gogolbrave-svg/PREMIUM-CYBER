@@ -1600,13 +1600,13 @@ def _parse_card_bill_input(raw_text: str) -> tuple[str, str, str] | None:
 def _build_catalog_keyboard() -> InlineKeyboardMarkup:
   return InlineKeyboardMarkup(
       inline_keyboard=[
-          [InlineKeyboardButton(text="🔍 Доксинг — 20$", callback_data="srv_Доксинг_20", style="primary")],
-          [InlineKeyboardButton(text="💣 Снос Telegram аккаунта — 50$", callback_data="srv_Снос_Telegram_аккаунта_50", style="danger")],
-          [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 80$", callback_data="srv_DDos-атака_сайта_80", style="danger")],
-          [InlineKeyboardButton(text="📸 Взлом Instagram — 120$", callback_data="srv_Взлом_Instagram_120", style="primary")],
-          [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 150$", callback_data="srv_Взлом_Telegram_аккаунта_150", style="danger")],
-          [InlineKeyboardButton(text="💣 Снос TG канала или бота — 200$", callback_data="srv_Снос_TG_канала_или_бота_200", style="primary")],
-          [InlineKeyboardButton(text="🌐 Снос сайта — 300$", callback_data="srv_Снос_сайта_300", style="danger")],
+          [InlineKeyboardButton(text="🔍 Доксинг — 35$", callback_data="srv_Доксинг_35", style="primary")],
+          [InlineKeyboardButton(text="💣 Снос Telegram аккаунта — 70$", callback_data="srv_Снос_Telegram_аккаунта_70", style="danger")],
+          [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 125$", callback_data="srv_DDos-атака_сайта_125", style="danger")],
+          [InlineKeyboardButton(text="📸 Взлом Instagram — 160$", callback_data="srv_Взлом_Instagram_160", style="primary")],
+          [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 195$", callback_data="srv_Взлом_Telegram_аккаунта_195", style="danger")],
+          [InlineKeyboardButton(text="💣 Снос TG канала или бота — 250$", callback_data="srv_Снос_TG_канала_или_бота_250", style="primary")],
+          [InlineKeyboardButton(text="🌐 Снос сайта — 365$", callback_data="srv_Снос_сайта_365", style="danger")],
           [InlineKeyboardButton(text="🛠 Особый заказ — Рассчитать стоимость", callback_data="srv_special_order", style="primary")],
           [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_home", style="danger")],
       ]
