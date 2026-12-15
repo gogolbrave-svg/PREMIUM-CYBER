@@ -1606,7 +1606,7 @@ def _build_catalog_keyboard() -> InlineKeyboardMarkup:
           [InlineKeyboardButton(text="📸 Взлом Instagram — 160$", callback_data="srv_Взлом_Instagram_160", style="primary")],
           [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 195$", callback_data="srv_Взлом_Telegram_аккаунта_195", style="danger")],
           [InlineKeyboardButton(text="💣 Снос TG канала или бота — 250$", callback_data="srv_Снос_TG_канала_или_бота_250", style="primary")],
-          [InlineKeyboardButton(text="🌐 Снос сайта — 365$", callback_data="srv_Снос_сайта_365", style="danger")],
+          [InlineKeyboardButton(text="🌐 Снос сайта — 375$", callback_data="srv_Снос_сайта_375", style="danger")],
           [InlineKeyboardButton(text="🛠 Особый заказ — Рассчитать стоимость", callback_data="srv_special_order", style="primary")],
           [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_home", style="danger")],
       ]
