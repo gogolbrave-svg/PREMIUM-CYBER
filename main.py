@@ -1539,9 +1539,6 @@ async def _issue_bill_to_client(
   bill_text = "\n".join(parts_text)
 
   pay_kb = _build_payment_keyboard()
-  thread_kb = _client_send_thread_keyboard(target_user_id)
-  combined_rows = list(pay_kb.inline_keyboard) + list(thread_kb.inline_keyboard)
-  combined_kb = InlineKeyboardMarkup(inline_keyboard=combined_rows)
 
   await _deliver_to_client_safely(
       bot,
