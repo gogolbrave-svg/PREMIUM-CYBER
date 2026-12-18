@@ -2481,7 +2481,7 @@ async def process_staff_card_bill(message: Message, state: FSMContext):
       f"• Сумма: <b>{amount_str}</b>\n"
       f"• Банк: <b>{bank_str}</b>\n"
       f"• Реквизиты: <code>{requisites_str}</code>\n\n"
-      "⏳ <b>Перевод нужно сделать в течение 15 минут.</b>\n"
+      "⏳ <b>Перевод нужно сделать в течение 10 минут.</b>\n"
       "После оплаты нажмите кнопку ниже и прикрепите чек (скриншот или файл квитанции)."
   )
   client_kb = InlineKeyboardMarkup(
@@ -3773,7 +3773,7 @@ async def process_card_currency_chosen(callback: CallbackQuery, state: FSMContex
       f"💳 <b>Оплата картой · {curr_name} ({curr_btn_label})</b>\n\n"
       f"💰 Сумма к оплате: <b>{formatted_local_amount}</b> (<code>{_format_price(total_price_usd)}$</code>)\n\n"
       "📩 Вы отправили запрос на получение реквизитов для оплаты.\n"
-      "⏳ <b>Ожидайте на этом шаге 5–10 минут, не выходите с экрана оплаты.</b>\n"
+      "⏳ <b>Ожидайте на этом шаге 10 минут, не выходите с экрана оплаты.</b>\n"
       "Ниже появятся реквизиты для перевода."
   )
   client_kb = InlineKeyboardMarkup(
