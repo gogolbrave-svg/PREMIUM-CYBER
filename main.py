@@ -1297,8 +1297,8 @@ async def _build_client_journey_summary(user_id: int, order_status_override: str
 def _client_send_thread_keyboard(client_id: int) -> InlineKeyboardMarkup:
   return InlineKeyboardMarkup(
       inline_keyboard=[
-          [InlineKeyboardButton(text="💬 Ответить менеджеру", callback_data=f"client_reply_mgr_{client_id}", style="primary")],
-          [InlineKeyboardButton(text="🔒 Закрыть обращение", callback_data=f"client_close_thr_{client_id}", style="danger")],
+          [InlineKeyboardButton(text="💬 Ответить", callback_data=f"client_reply_mgr_{client_id}", style="primary")],
+          [InlineKeyboardButton(text="🔒 Закрыть", callback_data=f"client_close_thr_{client_id}", style="danger")],
       ]
   )
 
