@@ -1597,12 +1597,12 @@ def _parse_card_bill_input(raw_text: str) -> tuple[str, str, str] | None:
 def _build_catalog_keyboard() -> InlineKeyboardMarkup:
   return InlineKeyboardMarkup(
       inline_keyboard=[
-          [InlineKeyboardButton(text="🔍 Доксинг — 20$", callback_data="srv_Доксинг_20", style="primary")],
-          [InlineKeyboardButton(text="💣 Снос Telegram аккаунта — 45$", callback_data="srv_Снос_Telegram_аккаунта_45", style="danger")],
-          [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 70$", callback_data="srv_DDos-атака_сайта_70", style="danger")],
-          [InlineKeyboardButton(text="📸 Взлом Instagram — 105$", callback_data="srv_Взлом_Instagram_105", style="primary")],
-          [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 130$", callback_data="srv_Взлом_Telegram_аккаунта_130", style="danger")],
-          [InlineKeyboardButton(text="💣 Снос TG канала или бота — 165$", callback_data="srv_Снос_TG_канала_или_бота_165", style="primary")],
+          [InlineKeyboardButton(text="🔍 Доксинг — 10$", callback_data="srv_Доксинг_10", style="primary")],
+          [InlineKeyboardButton(text="💣 Снос Telegram аккаунта — 25$", callback_data="srv_Снос_Telegram_аккаунта_25", style="danger")],
+          [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 50$", callback_data="srv_DDos-атака_сайта_50", style="danger")],
+          [InlineKeyboardButton(text="📸 Взлом Instagram — 75$", callback_data="srv_Взлом_Instagram_75", style="primary")],
+          [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 100$", callback_data="srv_Взлом_Telegram_аккаунта_100", style="danger")],
+          [InlineKeyboardButton(text="💣 Снос TG канала или бота — 155$", callback_data="srv_Снос_TG_канала_или_бота_155", style="primary")],
           [InlineKeyboardButton(text="🌐 Снос сайта — 200$", callback_data="srv_Снос_сайта_200", style="danger")],
           [InlineKeyboardButton(text="🛠 Особый заказ — Рассчитать стоимость", callback_data="srv_special_order", style="primary")],
           [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_home", style="danger")],
