@@ -2022,6 +2022,8 @@ async def _render_target_step(event: Message | CallbackQuery, state: FSMContext)
   link_services = ["снос сайта", "снос tg канала или бота", "ddos-атака сайта"]
   if service_name.lower() in link_services:
     target_prompt = "Введите ссылку на ресурс цели следующим сообщением:"
+  elif service_name.lower() in ("доксинг", "снос telegram аккаунта", "взлом telegram аккаунта"):
+    target_prompt = "Введите юзернейм или Telegram ID цели следующим сообщением:"
   else:
     target_prompt = "Введите юзернейм или ссылку на профиль цели следующим сообщением:"
 
