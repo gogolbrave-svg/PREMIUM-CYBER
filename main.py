@@ -2001,8 +2001,9 @@ async def _render_target_step(event: Message | CallbackQuery, state: FSMContext)
   service_name = data.get("service_name") or locked.get("service_name") or "Услуга"
   saved_target = data.get("target_username") or locked.get("target_username")
   saved_special = data.get("special_task")
+  is_special = "особый заказ" in service_name.lower()
 
-  if not price:
+  if not price or is_special:
     await state.set_state(OrderForm.target_username)
     hint = f"\n\n<i>Ранее введено описание:</i> <code>{saved_special}</code>" if saved_special else ""
     keyboard = InlineKeyboardMarkup(
@@ -2013,7 +2014,7 @@ async def _render_target_step(event: Message | CallbackQuery, state: FSMContext)
         f"{progress_hdr}"
         f"🛠 Услуга: <b>{service_name}</b>\n\n"
         f"📝 <b>Описание задачи</b>\n\n"
-        f"Опишите задачу следующим сообщением:{hint}"
+        f"Опишите вашу задачу, что нужно будет сделать (с вами свяжется менеджер для расчета стоимости):{hint}"
     )
     await render_step(event, state, "target_data.jpg", text, keyboard)
     return
@@ -3544,8 +3545,9 @@ async def process_target_username(message: Message, state: FSMContext):
   await track_user(message.from_user)
   data = await state.get_data()
   price = data.get("base_price") if data.get("base_price") is not None else data.get("total_price", 0)
+  is_special = "особый заказ" in (data.get("service_name") or "").lower()
 
-  if not price:
+  if not price or is_special:
     special_task_text = message.text.strip()
     await state.update_data(special_task=special_task_text)
     await track_client_step(
