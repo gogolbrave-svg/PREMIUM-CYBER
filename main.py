@@ -2056,7 +2056,6 @@ async def _render_special_link_step(event: Message | CallbackQuery, state: FSMCo
   text = (
       f"{progress_hdr}"
       f"🛠 Услуга: <b>{service_name}</b>\n\n"
-      f"📝 <b>Описание задачи:</b> {saved_task}\n\n"
       f"🔗 <b>Ссылка на цель</b>\n\n"
       f"Отправьте ссылку на цель следующим сообщением:{link_hint}"
   )
