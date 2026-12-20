@@ -2034,7 +2034,7 @@ async def _render_target_step(event: Message | CallbackQuery, state: FSMContext)
   progress_hdr = format_step_progress(2, 5, "Данные цели")
   text = (
       f"{progress_hdr}"
-      f"⚡️ Услуга: <b>{service_name} ({_format_price(price)}$)</b>\n\n"
+      f"⚡️ Услуга: <b>{service_name}{'' if 'особый заказ' in service_name.lower() else f' ({_format_price(price)}$)'}</b>\n\n"
       f"🎯 <b>Данные цели</b>\n\n"
       f"{target_prompt}{hint}"
   )
