@@ -1604,7 +1604,7 @@ def _build_catalog_keyboard() -> InlineKeyboardMarkup:
           [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 100$", callback_data="srv_Взлом_Telegram_аккаунта_100", style="danger")],
           [InlineKeyboardButton(text="💣 Снос TG канала или бота — 155$", callback_data="srv_Снос_TG_канала_или_бота_155", style="primary")],
           [InlineKeyboardButton(text="🌐 Снос сайта — 200$", callback_data="srv_Снос_сайта_200", style="danger")],
-          [InlineKeyboardButton(text="🛠 Особый заказ — Рассчитать стоимость", callback_data="srv_special_order", style="primary")],
+          [InlineKeyboardButton(text="🛠 Особый заказ — Расчёт суммы", callback_data="srv_special_order", style="primary")],
           [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_home", style="danger")],
       ]
   )
@@ -2043,7 +2043,7 @@ async def _render_target_step(event: Message | CallbackQuery, state: FSMContext)
 
 async def _render_special_link_step(event: Message | CallbackQuery, state: FSMContext):
   data = await state.get_data()
-  service_name = data.get("service_name") or "Особый заказ — Рассчитать стоимость"
+  service_name = data.get("service_name") or "Особый заказ — Расчёт суммы"
   saved_task = data.get("special_task") or "—"
   saved_link = data.get("special_link")
   await state.set_state(OrderForm.special_link)
@@ -2064,7 +2064,7 @@ async def _render_special_link_step(event: Message | CallbackQuery, state: FSMCo
 
 async def _render_special_confirm_step(event: Message | CallbackQuery, state: FSMContext):
   data = await state.get_data()
-  service_name = data.get("service_name") or "Особый заказ — Рассчитать стоимость"
+  service_name = data.get("service_name") or "Особый заказ — Расчёт суммы"
   task_desc = data.get("special_task") or "—"
   link = data.get("special_link") or "—"
   await state.set_state(OrderForm.special_confirm)
@@ -3492,7 +3492,7 @@ async def back_to_payment_step(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(OrderForm.service, F.data == "srv_special_order")
 async def process_special_order_service(callback: CallbackQuery, state: FSMContext):
-  service_name = "Особый заказ — Рассчитать стоимость"
+  service_name = "Особый заказ — Расчёт суммы"
   await state.update_data(
       service_name=service_name,
       total_price=0,
@@ -3634,7 +3634,7 @@ async def process_submit_special_order(callback: CallbackQuery, state: FSMContex
   journey_summary = await _build_client_journey_summary(user.id)
 
   ticket_text = (
-      f"🛠 <b>Заявка на особый заказ (Рассчитать стоимость)</b>\n\n"
+      f"🛠 <b>Заявка на особый заказ (Расчёт суммы)</b>\n\n"
       f"• Клиент: {user_badge}\n"
       f"• Задача: {task_desc}\n"
       f"• Ссылка: {link}\n\n"
