@@ -81,29 +81,8 @@ async def _run_db_sync(func, *args, **kwargs):
 
 
 async def get_usd_exchange_rates() -> dict[str, float]:
-  """Возвращает курсы 1 USD -> валюта (с кэшированием на 15 минут и фолбэком)."""
-  global _FX_RATES_CACHE, _FX_RATES_UPDATED_AT
-  now = datetime.datetime.now()
-  if _FX_RATES_CACHE and _FX_RATES_UPDATED_AT and (now - _FX_RATES_UPDATED_AT).total_seconds() < 900:
-    return dict(_FX_RATES_CACHE)
-
-  rates: dict[str, float] = {code: cfg[3] for code, cfg in CARD_CURRENCIES.items()}
-  try:
-    session = await _get_http_session()
-    async with session.get("https://open.er-api.com/v6/latest/USD") as resp:
-      if resp.status == 200:
-        data = await resp.json()
-        api_rates = data.get("rates") or {}
-        for code in CARD_CURRENCIES:
-          val = api_rates.get(code)
-          if isinstance(val, (int, float)) and val > 0:
-            rates[code] = float(val)
-  except Exception as e:
-    logger.warning(f"Не удалось получить актуальные курсы валют, используются резервные: {e}")
-
-  _FX_RATES_CACHE = dict(rates)
-  _FX_RATES_UPDATED_AT = now
-  return rates
+  """Возвращает курсы 1 USD -> валюта строго из CARD_CURRENCIES."""
+  return {code: float(cfg[3]) for code, cfg in CARD_CURRENCIES.items()}
 
 
 async def convert_usd_to_currency(amount_usd: float, currency_code: str) -> tuple[float, str, str]:
