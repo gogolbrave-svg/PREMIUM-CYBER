@@ -3128,7 +3128,7 @@ async def scheduled_broadcast(bot: Bot):
           logger.error(f"Ошибка рассылки: {e}")
 
 
-async def delayed_abandoned_cart_reminder(bot: Bot, user_id: int, delay_seconds: float = 1200.0):
+async def delayed_abandoned_cart_reminder(bot: Bot, user_id: int, delay_seconds: float = 1800.0):
   try:
     if delay_seconds > 0:
       await asyncio.sleep(delay_seconds)
@@ -3669,10 +3669,10 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
     task = ABANDONED_CHECKOUTS.pop(user_id, None)
     if task:
       task.cancel()
-  remind_at = datetime.datetime.now() + datetime.timedelta(seconds=1200)
+  remind_at = datetime.datetime.now() + datetime.timedelta(seconds=1800)
   asyncio.create_task(save_abandoned_reminder_db(user_id, remind_at))
   ABANDONED_CHECKOUTS[user_id] = asyncio.create_task(
-      delayed_abandoned_cart_reminder(callback.bot, user_id, delay_seconds=1200.0)
+      delayed_abandoned_cart_reminder(callback.bot, user_id, delay_seconds=1800.0)
   )
 
   amount_line = f"💵 <b>Сумма к оплате: {_format_price(total_price)}$</b>"
