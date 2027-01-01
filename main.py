@@ -1576,13 +1576,13 @@ def _parse_card_bill_input(raw_text: str) -> tuple[str, str, str] | None:
 def _build_catalog_keyboard() -> InlineKeyboardMarkup:
   return InlineKeyboardMarkup(
       inline_keyboard=[
-          [InlineKeyboardButton(text="🔍 Доксинг — 40$", callback_data="srv_Доксинг_40", style="primary")],
+          [InlineKeyboardButton(text="🔍 Доксинг — 30$", callback_data="srv_Доксинг_30", style="primary")],
           [InlineKeyboardButton(text="💣 Снос Telegram аккаунта — 75$", callback_data="srv_Снос_Telegram_аккаунта_75", style="danger")],
-          [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 100$", callback_data="srv_DDos-атака_сайта_100", style="danger")],
-          [InlineKeyboardButton(text="📸 Взлом Instagram — 145$", callback_data="srv_Взлом_Instagram_145", style="primary")],
+          [InlineKeyboardButton(text="⚡️ DDos-атака сайта — 120$", callback_data="srv_DDos-атака_сайта_120", style="danger")],
+          [InlineKeyboardButton(text="📸 Взлом Instagram — 155$", callback_data="srv_Взлом_Instagram_155", style="primary")],
           [InlineKeyboardButton(text="💬 Взлом Telegram аккаунта — 190$", callback_data="srv_Взлом_Telegram_аккаунта_190", style="danger")],
-          [InlineKeyboardButton(text="💣 Снос TG канала или бота — 250$", callback_data="srv_Снос_TG_канала_или_бота_250", style="primary")],
-          [InlineKeyboardButton(text="🌐 Снос сайта — 330$", callback_data="srv_Снос_сайта_330", style="danger")],
+          [InlineKeyboardButton(text="💣 Снос TG канала или бота — 265$", callback_data="srv_Снос_TG_канала_или_бота_265", style="primary")],
+          [InlineKeyboardButton(text="🌐 Снос сайта — 340$", callback_data="srv_Снос_сайта_340", style="danger")],
           [InlineKeyboardButton(text="🛠 Особый заказ — Расчёт суммы", callback_data="srv_special_order", style="primary")],
           [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_home", style="danger")],
       ]
